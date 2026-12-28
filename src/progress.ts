@@ -28,6 +28,18 @@ export function durationText(milliseconds: number) {
   return minutes ? minutes + ' min ' + seconds % 60 + ' s' : seconds + ' s';
 }
 
+export function calendarFrequency(entries: Pick<WorkoutReport, 'endedAt' | 'registered'>[], first: number, next: number) {
+  const counts = new Map<number, number>();
+  for (const entry of entries) {
+    if (entry.endedAt < first || entry.endedAt >= next) continue;
+    const day = dayStart(entry.endedAt);
+    // Zero mantém o dia consultável mesmo quando só há exercícios pulados.
+    counts.set(day, (counts.get(day) ?? 0) + Number(entry.registered > 0));
+  }
+  const trainingDays = [...counts.values()].filter(count => count > 0).length;
+  return { counts, trainingDays };
+}
+
 export function periodTotals(entries: WorkoutReport[]) {
   const days = new Set(entries.map(entry => dayStart(entry.endedAt)));
   const volume = entries.reduce<number | null>((sum, entry) =>

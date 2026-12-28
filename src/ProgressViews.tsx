@@ -7,7 +7,7 @@ import { Touch, Button, Copy, Heading } from './ui';
 import { colors, fonts, radius, size, space, type } from './theme';
 import type { WorkoutReport } from './storage';
 import { formatKg, formatSet, type WorkoutPeriod } from './workout';
-import { dayStart, durationText, periodTotals, volumeText, weeklyTotals } from './progress';
+import { calendarFrequency, dayStart, durationText, periodTotals, volumeText, weeklyTotals } from './progress';
 
 function Metric({ label, children }: { label: string; children: ReactNode }) {
   const { width, fontScale } = useWindowDimensions();
@@ -79,12 +79,7 @@ export function FrequencyCalendar({ entries, month, selected, onMonth, onSelect 
   const first = monthStart(0);
   const next = monthStart(1);
   const today = dayStart(Date.now());
-  const counts = new Map<number, number>();
-  for (const entry of entries) {
-    if (entry.endedAt < first || entry.endedAt >= next) continue;
-    const day = dayStart(entry.endedAt);
-    counts.set(day, (counts.get(day) ?? 0) + 1);
-  }
+  const { counts, trainingDays } = calendarFrequency(entries, first, next);
   const offset = new Date(first).getDay();
   const length = new Date(next - 1).getDate();
   return <View style={styles.group}>
@@ -104,22 +99,26 @@ export function FrequencyCalendar({ entries, month, selected, onMonth, onSelect 
         const number = week * 7 + col - offset + 1;
         if (number < 1 || number > length) return <View key={col} style={styles.flex} />;
         const day = dayStart(first, number - 1);
-        const count = counts.get(day) ?? 0;
-        return <Touch key={col} disabled={!count} accessibilityRole="button"
-          accessibilityLabel={fullDate(day) + ', ' + count + (count === 1 ? ' treino' : ' treinos')}
-          accessibilityState={{ selected: day === selected, disabled: !count }}
+        const count = counts.get(day);
+        const hasHistory = count !== undefined;
+        const label = count === 0 ? 'Registro sem execução' : (count ?? 0) + (count === 1 ? ' treino' : ' treinos');
+        return <Touch key={col} disabled={!hasHistory} accessibilityRole="button"
+          accessibilityLabel={fullDate(day) + ', ' + label}
+          accessibilityState={{ selected: day === selected, disabled: !hasHistory }}
           style={[styles.day, day === today && styles.today, day === selected && styles.selected]}
           onPress={() => onSelect(day === selected ? undefined : day)}>
-          <Copy style={count ? styles.text : undefined}>{number}</Copy>
+          <Copy style={hasHistory ? styles.text : undefined}>{number}</Copy>
           <View style={styles.dots}>
-            {Array.from({ length: Math.min(3, count) }, (_, i) => <View key={i} style={styles.dot} />)}
+            {count === 0 ? <View style={styles.historyDash} /> :
+              Array.from({ length: Math.min(3, count ?? 0) }, (_, i) => <View key={i} style={styles.dot} />)}
           </View>
         </Touch>;
       })}
     </View>)}
     </View>
     </ScrollView>
-    <Copy style={styles.center}>{counts.size} {counts.size === 1 ? 'dia de treino' : 'dias de treino'} · Toque em uma data marcada</Copy>
+    <Copy style={styles.center}>{trainingDays} {trainingDays === 1 ? 'dia de treino' : 'dias de treino'} · Toque em uma data marcada</Copy>
+    {counts.size > trainingDays && <Copy style={styles.center}>O traço indica registros sem execução.</Copy>}
     {selected !== undefined && <Button compact label="Mostrar o mês inteiro" onPress={() => onSelect()} />}
   </View>;
 }
@@ -208,6 +207,7 @@ const styles = StyleSheet.create({
   selected: { backgroundColor: colors.blueSubtle, borderColor: colors.blueLight, borderWidth: 1, borderRadius: 12 },
   dots: { height: 6, gap: 2, flexDirection: 'row' },
   dot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.blueLight },
+  historyDash: { width: 12, height: 2, alignSelf: 'center', backgroundColor: colors.muted },
   barCell: { minWidth: 58, paddingHorizontal: space.xs, alignItems: 'center', paddingVertical: 8, gap: 4 },
   barTrack: { height: 88, width: 24, backgroundColor: colors.raised, borderRadius: 6, justifyContent: 'flex-end' },
   bar: { borderRadius: 6, backgroundColor: colors.blue },

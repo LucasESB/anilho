@@ -40,15 +40,8 @@ export function RestTimer({ rest, ms, preview, busy, onAction }: {
   const seconds = Math.ceil(ms / 1000);
   const finished = seconds === 0;
   const [expanded, setExpanded] = useState(false);
-  const [hidden, setHidden] = useState(false);
-  useEffect(() => {
-    setHidden(false);
-    if (!finished) return;
-    const timeout = setTimeout(() => setHidden(true), 2000);
-    return () => clearTimeout(timeout);
-  }, [finished]);
-  if (finished) return hidden ? null : <Copy style={[type.label, { color: colors.success }]}>
-    {rest.short ? 'Pausa curta concluída' : 'Descanso concluído'}
+  if (finished) return <Copy style={[type.label, { color: colors.success }]}>
+    {rest.short ? 'Pausa curta concluída' : 'Descanso concluído'} · {formatTime(seconds)}
   </Copy>;
   const status = rest.short ? 'Pausa curta' : paused ? 'Pausado' : 'Descanso';
   return <View style={styles.timer}>

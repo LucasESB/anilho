@@ -297,6 +297,11 @@ export function nextSessionSet(session: Session, excludeId?: number) {
   return nextTrainingSet(session.sets.filter(set => set.id !== excludeId && !skipped.has(set.exercise)), session.rest);
 }
 
+export function sessionNavigation(session: Session) {
+  const pending = nextSessionSet(session);
+  return { pending, reviewSkipped: !pending && session.exercises.some(item => item.skipped) };
+}
+
 export function canEditSets(session: Session, position: number) {
   if (circuitFor(session.circuits, position)) return false;
   const sets = session.sets.filter(set => set.exercise === position);

@@ -6,6 +6,7 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { storage } = require('./sqlite.cjs');
 const workout = require('../src/workout.ts');
+const { calendarFrequency, dayStart, periodTotals } = require('../src/progress.ts');
 
 function file(t) {
   // Keep rest deadlines independent of machine speed and pauses in the runner.
@@ -176,6 +177,247 @@ test('F treino, métricas, revisão parcial e nova sessão',async t=>{
   for(const [metric,values] of Object.entries({load:[0,32500],reps:[8,9],volume:[0,292500]}))
     assert.deepEqual(points(entries,metric).map(p=>p.value),values);
   f.check();
+});
+
+for (const scenario of ['drop set', 'rest-pause', 'sem nota', 'empate', 'interrompida']) {
+  test('C01 observação da última série completa intercalada — ' + scenario, async t => {
+    const {api, f} = await setup(t);
+    const pause = scenario === 'rest-pause';
+    const method = pause ? {restPause:{seconds:'30', blocks:'2'}} : {drops:[input('3','2')]};
+    await api.savePlan(1, plan('A', [single(1, method), single(1)]));
+    const {id, exercises:[a,b], sets:[first,second]} = await api.startWorkout(1);
+    assert.ok(first.id < second.id);
+    if (scenario !== 'sem nota') await api.saveExerciseNote(id, a.id, 1, 'A');
+    await api.saveExerciseNote(id, b.id, 1, 'B');
+    await api.saveSet(id, first.id, input(), true);
+    if (pause) {
+      t.mock.timers.tick(30001);
+      await api.saveSet(id, first.id, input('4','3'), true, 1);
+    }
+    await api.setExerciseSkipped(id, a.position, true);
+    t.mock.timers.tick(30001);
+    await api.saveSet(id, second.id, input('5','4'), true);
+    await api.setExerciseSkipped(id, a.position, false);
+    if (scenario !== 'empate') t.mock.timers.tick(1000);
+    if (scenario === 'interrompida') await api.stopMethodSet(id, first.id);
+    else await api.saveSet(id, first.id, input('3','2'), true, pause ? 2 : 1);
+    const report = await api.finishWorkout(id, 'complete');
+    assert.equal(report.done, scenario === 'interrompida' ? 1 : 2);
+
+    const reopened = f.open();
+    const next = await reopened.startWorkout(1);
+    const note = scenario === 'sem nota' ? null
+      : scenario === 'empate' || scenario === 'interrompida' ? 'B' : 'A';
+    assert.deepEqual((await reopened.loadPrevious(next.id)).get(1), {grams:5000, reps:4, note});
+    f.check();
+  });
+}
+
+test('C02 dias só com pulados continuam consultáveis sem aumentar a frequência', async t => {
+  const {api, f} = await setup(t);
+  const day = dayStart(Date.now());
+  for (let i = 0; i < 2; i++) {
+    const s = await api.startWorkout(1);
+    await api.saveExerciseNote(s.id, s.exercises[0].id, 1, 'Pulado');
+    for (const e of s.exercises) await api.setExerciseSkipped(s.id, e.position, true);
+    await api.finishWorkout(s.id, 'partial');
+  }
+  const reopened = f.open();
+  const history = await reopened.listHistory();
+  assert.equal(history.length, 2);
+  assert.equal((await reopened.loadHistoryEntry(history[0].id)).exercises[0].note, 'Pulado');
+  const { counts, trainingDays } = calendarFrequency(history, day, dayStart(day, 1));
+  assert.equal(counts.get(day), 0);
+  assert.equal(trainingDays, 0);
+  assert.equal((await reopened.loadStatistics()).reports.length, 0);
+  f.check();
+});
+
+test('C02 dia misto conta só execuções, inclusive série interrompida, e respeita filtros', async t => {
+  const {api, f} = await setup(t);
+  await api.savePlan(undefined, plan('B', [single(1, {drops:[input()]})]));
+  const day = dayStart(Date.now());
+  const next = dayStart(day, 1);
+  const skipped = await api.startWorkout(1);
+  await api.setExerciseSkipped(skipped.id, 0, true);
+  await api.finishWorkout(skipped.id, 'partial');
+  const partial = await api.startWorkout(2);
+  await api.saveSet(partial.id, partial.sets[0].id, input(), true);
+  await api.stopMethodSet(partial.id, partial.sets[0].id);
+  assert.equal((await api.finishWorkout(partial.id, 'complete')).done, 0);
+  const regular = await api.startWorkout(1);
+  await api.saveSet(regular.id, regular.sets[0].id, input('', '8'), true);
+  await api.finishWorkout(regular.id, 'partial');
+  const history = await api.listHistory();
+  const { counts, trainingDays } = calendarFrequency(history, day, next);
+  assert.equal(counts.get(day), 2);
+  assert.equal(trainingDays, 1);
+  const {reports} = await api.loadStatistics({start:day, end:next});
+  assert.equal(reports.length, counts.get(day));
+  assert.equal(periodTotals(reports).days, trainingDays);
+  assert.equal(calendarFrequency(history.filter(e => e.planId === 1), day, next).counts.get(day), 1);
+  f.check();
+});
+
+test('C02 calendário respeita limites locais do mês e distingue dia vazio de pulado', () => {
+  const first = new Date(2026, 11, 1).getTime();
+  const next = new Date(2027, 0, 1).getTime();
+  const {counts, trainingDays} = calendarFrequency([
+    {endedAt:first - 1, registered:1}, {endedAt:first, registered:0},
+    {endedAt:next - 1, registered:3}, {endedAt:next, registered:1},
+  ], first, next);
+  assert.deepEqual([...counts], [[first, 0], [dayStart(next, -1), 1]]);
+  assert.equal(counts.has(dayStart(first, 1)), false);
+  assert.equal(trainingDays, 1);
+});
+
+test('C03 concluir a última disponível leva à revisão e mantém descanso e sessão ativa', async t => {
+  const {api, f} = await setup(t);
+  const {id, sets:[a,b]} = await api.startWorkout(1);
+  const skipped = await api.setExerciseSkipped(id, a.exercise, true);
+  assert.equal(workout.sessionNavigation(skipped).pending.id, b.id);
+  const {session} = await api.saveSet(id, b.id, input(), true);
+  assert.deepEqual(workout.sessionNavigation(session), {pending:undefined, reviewSkipped:true});
+  assert.equal(session.rest.source, b.id);
+  assert.equal(session.sets.filter(workout.isSetPending).length, 1);
+  const reopened = f.open();
+  const active = (await reopened.loadWorkout()).session;
+  assert.deepEqual(active, session);
+  assert.equal(workout.sessionNavigation(active).reviewSkipped, true);
+  await assert.rejects(reopened.finishWorkout(id, 'complete'), reopened.WorkoutRuleError);
+  const resumed = await reopened.setExerciseSkipped(id, a.exercise, false);
+  assert.equal(workout.sessionNavigation(resumed).pending.id, a.id);
+  assert.deepEqual(resumed.rest, session.rest);
+  const finished = await reopened.saveSet(id, a.id, input(), true);
+  assert.deepEqual(workout.sessionNavigation(finished.session), {pending:undefined, reviewSkipped:false});
+  f.check();
+});
+
+test('C03 encerrar método parcial leva à revisão somente depois da última etapa disponível', async t => {
+  const {api, f} = await setup(t);
+  await api.savePlan(1, plan('A', [single(1), single(2, {drops:[input('3')]})]));
+  const {id, sets:[a,b]} = await api.startWorkout(1);
+  await api.setExerciseSkipped(id, a.exercise, true);
+  const {session} = await api.saveSet(id, b.id, input(), true);
+  assert.equal(workout.sessionNavigation(session).pending.id, b.id);
+  assert.equal(workout.sessionNavigation(session).reviewSkipped, false);
+  const stopped = await api.stopMethodSet(id, b.id);
+  assert.deepEqual(workout.sessionNavigation(stopped), {pending:undefined, reviewSkipped:true});
+  assert.equal(stopped.rest.source, b.id);
+  assert.equal((await api.finishWorkout(id, 'partial')).registered, 1);
+  f.check();
+});
+
+test('C03 remoção esgota a fila e desfazer recupera a pendência com o mesmo descanso', async t => {
+  const {api, f} = await setup(t);
+  await api.savePlan(1, plan('A', [single(1), single(2, {}, 2)]));
+  const {id, sets:[a,b,c]} = await api.startWorkout(1);
+  await api.setExerciseSkipped(id, a.exercise, true);
+  const {session} = await api.saveSet(id, b.id, input(), true);
+  assert.equal(workout.sessionNavigation(session).reviewSkipped, false);
+  const removed = await api.removeSet(id, c.id);
+  assert.deepEqual(workout.sessionNavigation(removed.session), {pending:undefined, reviewSkipped:true});
+  assert.deepEqual(removed.session.rest, session.rest);
+  const restored = await removed.restore();
+  assert.equal(workout.sessionNavigation(restored).pending.id, c.id);
+  assert.equal(workout.sessionNavigation(restored).reviewSkipped, false);
+  assert.deepEqual(restored.rest, session.rest);
+  f.check();
+});
+
+test('C04 aviso, resumo e histórico concordam com relógio regressivo ou empatado', async t => {
+  const {api,f} = await setup(t);
+  const initial = Date.now();
+  const runs = [
+    [initial, '5', '8', false],
+    [initial - 60000, '6', '8', true],
+    [initial - 60000, '6', '9', true],
+    [initial - 60000, '6', '9', false],
+  ];
+  const expected = new Map();
+  for (const [time, kg, reps, record] of runs) {
+    t.mock.timers.setTime(time);
+    const session = await api.startWorkout(1);
+    const saved = await api.saveSet(session.id, session.sets[0].id, input(kg,reps), true);
+    assert.equal(saved.personalRecord, record);
+    const summary = await api.finishWorkout(session.id, 'partial');
+    assert.equal(summary.endedAt, time);
+    assert.equal(summary.records.length, Number(record));
+    expected.set(session.id, Number(record));
+  }
+  const reopened = f.open();
+  for (const report of await reopened.listHistory()) {
+    assert.equal(report.records.length, expected.get(report.id));
+  }
+  const stats = await reopened.loadStatistics({start:initial - 60000, end:initial});
+  assert.equal(stats.reports.reduce((sum, report) => sum + report.records.length, 0), 2);
+  f.check();
+});
+
+for (const allSkipped of [false, true]) {
+  test('C05 recusa descarte com ' + (allSkipped ? 'todos os exercícios pulados' : 'um exercício pulado'), async t => {
+    const {api,f} = await setup(t);
+    await api.setAutoSequence(1,true);
+    const session = await api.startWorkout(1);
+    const [first, second] = session.exercises;
+    await api.saveExerciseNote(session.id, first.id, first.libraryId, 'Rever no próximo treino');
+    await api.setExerciseSkipped(session.id, first.position, true);
+    if (allSkipped) await api.setExerciseSkipped(session.id, second.position, true);
+    const before = await api.loadWorkout();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(api.finishWorkout(session.id, 'discard'), api.WorkoutRuleError);
+    }
+    const reopened = f.open();
+    assert.deepEqual((await reopened.loadWorkout()).session, before.session);
+    assert.deepEqual(await reopened.listHistory(), []);
+    const report = await reopened.finishWorkout(session.id, 'partial');
+    assert.equal(report.registered, 0);
+    const history = await reopened.loadHistoryEntry(session.id);
+    assert.deepEqual(history.exercises.map(e => e.skipped), [1, Number(allSkipped)]);
+    assert.equal(history.exercises[0].note, 'Rever no próximo treino');
+    assert.equal(report.last, before.last);
+    assert.deepEqual(report.objectives, before.objectives);
+    assert.deepEqual((await reopened.loadStatistics()).reports, []);
+    f.check();
+  });
+}
+
+test('C05 permite descartar sessão vazia sem exercícios pulados', async t => {
+  const {api,f} = await setup(t);
+  const session = await api.startWorkout(1);
+  assert.equal(await api.finishWorkout(session.id, 'discard'), null);
+  const reopened = f.open();
+  assert.equal((await reopened.loadWorkout()).session, null);
+  assert.deepEqual(await reopened.listHistory(), []);
+  await assert.rejects(reopened.finishWorkout(session.id, 'discard'), reopened.WorkoutRuleError);
+  f.check();
+});
+
+test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e pausado', () => {
+  const ts = require('typescript');
+  const source = readFileSync(require.resolve('../src/RestTimer.tsx'), 'utf8');
+  const code = ts.transpile(source, {module:ts.ModuleKind.CommonJS, jsx:ts.JsxEmit.ReactJSX});
+  const element = (type, props) => ({type, ...props});
+  const exports = {};
+  new Function('exports', 'require', code)(exports, name => {
+    if (name === 'react/jsx-runtime') return {jsx:element, jsxs:element};
+    if (name === 'react') return {useState:value => [value, () => {}], useEffect:() => {}};
+    if (name === 'react-native') return {
+      StyleSheet:{create:styles => styles}, useWindowDimensions:() => ({width:390,fontScale:1}), View:'View',
+    };
+    if (name === './workout') return workout;
+    if (name === './ui') return {Copy:'Copy', Touch:'Touch', Button:'Button'};
+    if (name === './theme') return Object.fromEntries(
+      ['colors','fonts','radius','size','space','type'].map(key => [key, {}]));
+    return {default:name};
+  });
+  const label = (rest, now) => JSON.stringify(exports.RestTimer({
+    rest, ms:workout.remainingMs(rest, now), preview:'', busy:false,
+  }));
+  assert.match(label({source:1, endsAt:61000}, 1000), /Descanso, 01:00/);
+  assert.match(label({source:1, pausedMs:31000}, 90000), /Pausado, 00:31/);
+  assert.match(label({source:1, endsAt:61000}, 90000), /Descanso concluído.*00:00/);
+  assert.match(label({source:1, endsAt:61000, short:true}, 61000), /Pausa curta concluída.*00:00/);
 });
 
 test('T métodos, bloqueios e circuito entre voltas',async t=>{

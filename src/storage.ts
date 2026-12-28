@@ -1355,11 +1355,11 @@ export function finishWorkout(id: number, mode: FinishMode) {
     const session = await readSession(db);
     if (session?.id !== id) throw new WorkoutRuleError('Sessão indisponível');
     const registered = session.sets.filter((set) => set.completedAt !== null).length;
-    if (!registered && mode === 'discard') {
+    const skipped = session.exercises.some(item => item.skipped);
+    if (!registered && !skipped && mode === 'discard') {
       await db.runAsync('DELETE FROM session WHERE id = ?', id);
       return null;
     }
-    const skipped = session.exercises.some(item => item.skipped);
     if ((!registered && !skipped) || mode === 'discard' || (session.sets.some(isSetPending) && mode !== 'partial')) {
       throw new WorkoutRuleError('Finalização sem confirmação');
     }
@@ -1384,7 +1384,7 @@ export type WorkoutReport = SessionMetrics & {
   increases: { name: string; grams: number }[];
 };
 
-// Compute marks in chronological order so a later record never changes an earlier result.
+// Session IDs follow workout order even if the device clock moves backward.
 async function readReports(db: SQLiteDatabase, current?: Session): Promise<WorkoutReport[]> {
   // On finish, only the current plan's sessions and the relevant exercise marks are needed.
   const sessionFilter = current ? `AND s.id IN (SELECT id FROM session s WHERE planId = ? AND endedAt IS NOT NULL
@@ -1417,7 +1417,7 @@ async function readReports(db: SQLiteDatabase, current?: Session): Promise<Worko
         ROW_NUMBER() OVER (PARTITION BY s.id, e.libraryId ORDER BY ss.grams DESC, ss.reps DESC, ss.id) AS rank
       ${completedTraditionalSets} AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL AND e.libraryId IS NOT NULL
         ${markFilter}
-    ) WHERE rank = 1 ORDER BY endedAt, sessionId, libraryId`, ...(current ? [current.id] : []));
+    ) WHERE rank = 1 ORDER BY sessionId, libraryId`, ...(current ? [current.id] : []));
   const best = new Map<number, Mark>();
   const bySession = new Map<number, Mark[]>();
   const newRecords = new Map<number, Mark[]>();
@@ -1561,7 +1561,11 @@ async function readPrevious(db: SQLiteDatabase, sessionId: number) {
       JOIN session s ON s.id = e.sessionId
       JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
       WHERE s.endedAt IS NOT NULL AND e.libraryId = workout.libraryId AND ${fullyCompletedSet}
-      ORDER BY s.endedAt DESC, s.id DESC, ss.completedAt DESC, ss.id DESC
+      -- A série com etapas só termina na última redução ou bloco adicional.
+      ORDER BY s.endedAt DESC, s.id DESC,
+        COALESCE((SELECT d.completedAt FROM session_drop d
+                  WHERE d.setId = ss.id ORDER BY d.step DESC LIMIT 1), ss.completedAt) DESC,
+        ss.id DESC
       LIMIT 1
     ) AS note
     FROM workout_exercises workout

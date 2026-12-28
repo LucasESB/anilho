@@ -57,7 +57,7 @@ import { colors, fonts, motion, radius, size, space, type } from './src/theme';
 import { saveExerciseNote, reorderExercises, setExerciseSkipped, removeSet, replaceExercise, type WorkoutReport, applyLoad, addSet, changeRest, classifyLibraryExercise, createLibraryExercise, archivePlan, restorePlan, deletePlan, discardPlanDraft, duplicatePlan, finishWorkout, listExerciseHistory, listHistory, listLibraryExercises, loadHistoryEntry, loadPlanDraft, loadPrevious, loadStatistics,
   listRecentLibraryExerciseIds, loadWorkout, setAutoSequence, movePlanInObjective, assignPlan, reopenSet, saveObjective, savePlan, savePlanDraft, saveSet, stopMethodSet,
   startWorkout } from './src/storage';
-import { canSkipExercise, nextSessionSet, canEditSets, canReplaceExercise, seriesCount, suggestPlan, type PlanActivity, loadTargets, circuitFor, DEFAULT_REST_SECONDS, MUSCLE_GROUPS, TEMPO_PHASES, exerciseNameKey, formatKg, formatSet, formatTempo, formatTime, isSetComplete, isSetPending, nextPlannedChange, nextTrainingSet, objectiveKey, parseSet, plannedSet, planValidationIssue, restAfterCircuitSet, validateSet, type CircuitExerciseDraft, type ExerciseDraft, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanBlockDraft, type PlanDraft, type Session,
+import { canSkipExercise, nextSessionSet, sessionNavigation, canEditSets, canReplaceExercise, seriesCount, suggestPlan, type PlanActivity, loadTargets, circuitFor, DEFAULT_REST_SECONDS, MUSCLE_GROUPS, TEMPO_PHASES, exerciseNameKey, formatKg, formatSet, formatTempo, formatTime, isSetComplete, isSetPending, nextPlannedChange, nextTrainingSet, objectiveKey, parseSet, plannedSet, planValidationIssue, restAfterCircuitSet, validateSet, type CircuitExerciseDraft, type ExerciseDraft, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanBlockDraft, type PlanDraft, type Session,
   type SetInput, type SetValues, type TrainingSet, type WorkoutPeriod } from './src/workout';
 
 type Screen = 'archive' | 'home' | 'objective' | 'objectiveEditor' | 'editor' | 'active' | 'summary' | 'history' | 'detail'
@@ -289,7 +289,7 @@ function WorkoutApp() {
       // The session already exists even if its references cannot be loaded.
       queueMicrotask(() => run('read', () => loadPrevious(active.id), references => {
         setPrevious(references);
-        setShowExercises(!nextSessionSet(active) && active.exercises.some(item => item.skipped));
+        setShowExercises(sessionNavigation(active).reviewSkipped);
         setScreen('active');
       }));
     });
@@ -2625,13 +2625,15 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
       setRemoved(undefined);
       setUndo({ setId: saved.id, step, completedAt });
       setStageHistory(undefined);
-      const pending = nextSessionSet(next);
+      const { pending, reviewSkipped } = sessionNavigation(next);
       if (pending) select(pending.exercise);
+      if (reviewSkipped) onShowExercises();
       setSelectedRound(undefined);
       setReviewRounds(false);
       setRowId(pending?.id);
       AccessibilityInfo.announceForAccessibility(isSetComplete(saved)
-        ? (personalRecord ? 'Série concluída. Novo recorde pessoal.' : 'Série concluída')
+        ? (personalRecord ? 'Série concluída. Novo recorde pessoal.' : 'Série concluída.') +
+          (reviewSkipped ? ' Revise os exercícios pulados.' : '')
         : next.rest?.short && next.rest.source === saved.id
           ? `${methodStage(saved, step)} registrado. Pausa curta de ${saved.restPauseSeconds} segundos.`
           : `Etapa registrada. A seguir, ${methodStage(saved, step + 1).toLocaleLowerCase('pt-BR')}.`);
@@ -2697,10 +2699,12 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
           delete remaining[set.id];
           return remaining;
         });
-        const pending = nextSessionSet(next);
+        const { pending, reviewSkipped } = sessionNavigation(next);
         if (pending) move(pending.exercise, pending);
+        if (reviewSkipped) onShowExercises();
         AccessibilityInfo.announceForAccessibility(pending
           ? `Série parcial registrada. A seguir, ${next.exercises.find((item) => item.position === pending.exercise)?.name}, série ${pending.number}.`
+          : reviewSkipped ? 'Série parcial registrada. Revise os exercícios pulados.'
           : 'Série parcial registrada. Você pode finalizar o treino.');
       }) },
     ]);
@@ -2720,7 +2724,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
       ? ` · ${methodStage(firstPending, pendingStep.step)}` : ''} · ${formatSet(pendingValues)}`
     : skipped.length ? 'A seguir · revisar exercícios pulados' : 'A seguir · finalizar treino';
   const actionContext = row ? `${exercise.name} · ${circuit ? 'volta' : 'série'} ${row.number}` : undefined;
-  const timerVisible = rest && (!rest.short || shortPause);
+  const timerVisible = rest;
   const actionLabel = row ? registrationLabel(row, rowStep ?? 0) : 'Ir para série pendente';
 
   return (
@@ -2978,6 +2982,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                         update(result.session);
                         setUndo(undefined);
                         setRemoved({ restore: result.restore, number: result.number });
+                        if (sessionNavigation(result.session).reviewSkipped) onShowExercises();
                         if (active) {
                           setRowId(undefined);
                           setError(undefined);
