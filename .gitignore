@@ -1,5 +1,53 @@
+# Dependências e saídas do Expo
 node_modules/
 .expo/
 dist/
 .expo-export*/
+/web-build/
+/expo-env.d.ts
+
+# Caches, testes e logs
 *.tsbuildinfo
+.cache/
+.metro-cache/
+.metro-health-check*
+coverage/
+*.log
+
+# Compilação e configuração nativa local
+build/
+.gradle/
+.cxx/
+Pods/
+DerivedData/
+local.properties
+.xcode.env.local
+*.apk
+*.aab
+*.ipa
+
+# Variáveis locais e credenciais de assinatura
+.env
+.env.*
+!.env.example
+.npmrc
+credentials.json
+*.keystore
+*.jks
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+
+# Bancos locais e arquivos auxiliares do SQLite
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
