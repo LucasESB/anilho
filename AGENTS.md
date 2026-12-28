@@ -70,6 +70,13 @@
 - Isole CadenceError apenas na listagem e na abertura. Mantenha o aviso com a identificação do registro. Não enfileire nova tentativa automática nem converta uma ocorrência inválida em tradicional. Uma sessão bloqueada continua ativa no banco e impede novo início.
 - Em comandos, releia a entidade inteira na transação e recuse alterações destrutivas ou cópias de dados inválidos. Não repare o JSON durante a leitura. Execute node --test --test-name-pattern=B02 tests/skip.cjs.
 
+## Recuperação de operações (A02)
+
+- Use Operations para comandos da tela. Declare explicitamente as leituras repetíveis. Separe gravações de consultas posteriores e de accept. Nunca guarde um comando de escrita em Tentar novamente. Cancele leituras antigas por geração e bloqueie toques concorrentes durante a gravação.
+- Mantenha a fila única de access. O recibo em temp.write_receipt pertence à conexão, participa da transação e nunca substitui os dados de domínio. Na dúvida, verifique o fim da transação e o recibo antes do próximo acesso. A verificação de UnconfirmedWrite deve devolver a mesma forma de resultado do comando. Monte o resultado dentro da transação.
+- Preserve formulários até confirmação, confirme saídas com perda de edição e mantenha avisos de cadência identificáveis. Se accept falhar após a gravação, recarregue o estado persistido. Não libere comandos com estado desatualizado. Não mostre mensagens do driver.
+- Execute node --test --test-name-pattern=A02 tests/skip.cjs e a suíte completa. Teste Voltar no Android, painéis, encerramento e retomada em modo avião conforme o acompanhamento A02 da auditoria 01.
+
 ## Dados locais
 
 - `src/workout.ts` reúne tipos, validações e formatação. A interface usa kg e aceita vírgula ou ponto como separador decimal. O banco armazena a carga em gramas inteiros, com `null` para carga em branco.

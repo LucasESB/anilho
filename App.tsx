@@ -1,3 +1,5 @@
+import { Operations, type Operation, type Failure } from './src/operations';
+import { UnconfirmedWrite, WorkoutRuleError } from './src/storage';
 import { PlanReview } from './src/PlanReview';
 import type { Selection } from './src/planChanges';
 import { useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode, type Ref } from 'react';
@@ -60,7 +62,7 @@ import { canSkipExercise, nextSessionSet, canEditSets, canReplaceExercise, serie
 
 type Screen = 'archive' | 'home' | 'objective' | 'objectiveEditor' | 'editor' | 'active' | 'summary' | 'history' | 'detail'
   | 'statistics' | 'statisticsExercise';
-type Perform = <T>(task: () => Promise<T>, accept: (result: T) => void) => void;
+type Perform = <T>(task: () => Promise<T>, accept: (result: T) => void, kind?: Operation) => void;
 const restVibrationKey = 'anilho.rest-vibration';
 const periodOptions = [
   { value: 'all', label: 'Todo o histórico' },
@@ -105,6 +107,13 @@ export default function App() {
 
 type LastWorkout = { planId: number; objectiveId: number | null } | null;
 
+function confirmLeave(leave: () => void) {
+  Alert.alert('Sair sem salvar?', 'Alterações ainda não salvas serão perdidas.', [
+    { text: 'Continuar editando', style: 'cancel' },
+    { text: 'Sair', style: 'destructive', onPress: leave },
+  ]);
+}
+
 function WorkoutApp() {
   const { width } = useWindowDimensions();
   const [screen, setScreen] = useState<Screen>('home');
@@ -134,10 +143,12 @@ function WorkoutApp() {
   const [statisticsExercise, setStatisticsExercise] = useState<LibraryExercise>();
   const [detail, setDetail] = useState<{ entry: WorkoutReport; session: Session; origin: 'history' | 'summary' | 'statistics' }>();
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [recovery, setRecovery] = useState<{ message: string; retry: () => void }>();
+  const [restricted, setRestricted] = useState(false);
+  const failed = !!recovery;
   const [showExercises, setShowExercises] = useState(false);
-  const running = useRef(false);
-  const retry = useRef<(() => void) | null>(null);
+  const dirty = useRef(false);
+  const [operations] = useState(() => new Operations());
   const objective = objectives.find((item) => item.id === selectedObjective);
   const draftScope = editing ? `plan:${editing.id}` : `new:${selectedObjective ?? 'unassigned'}`;
 
@@ -148,41 +159,101 @@ function WorkoutApp() {
     setObjectives(data.objectives);
   }
 
-  function run<T>(task: () => Promise<T>, accept: (result: T) => void) {
-    if (running.current) return;
-    running.current = true;
-    setBusy(true);
-    retry.current = null;
-    setFailed(false);
-    void task().then(accept).catch(error => {
-      if (error instanceof CadenceError) {
-        Alert.alert('Cadência indisponível', error.message, [{ text: 'Fechar' }]);
+  function hydrate(data: Awaited<ReturnType<typeof loadWorkout>>) {
+    updateLibrary(data);
+    setSession(data.session);
+    setBlockedSession(data.blockedSession);
+    setBlockedPlanId(data.blockedPlanId);
+    setActivity(data.activity);
+    setRestricted(false);
+    setRecovery(undefined);
+  }
+
+  function refresh() {
+    run('refresh', async () => {
+      const data = await loadWorkout();
+      const references = screen === 'active' && data.session && data.session.id === session?.id
+        ? await loadPrevious(data.session.id) : undefined;
+      return { data, references };
+    }, ({ data, references }) => {
+      hydrate(data);
+      if (references) {
+        setPrevious(references);
+        setShowExercises(true);
         return;
       }
-      retry.current = () => run(task, accept);
-      setFailed(true);
-    }).finally(() => {
-      running.current = false;
-      setBusy(false);
+      selectObjective(undefined);
+      setScreen('home');
     });
   }
 
-  const perform: Perform = (task, accept) => {
-    if (!retry.current) run(task, accept);
+  function run<T>(kind: Operation, task: () => Promise<T>, accept: (value: T) => void) {
+    function failure({ error, retry, cancel, current }: Failure) {
+      if (error instanceof UnconfirmedWrite) {
+        const retryCheck = () => { if (current()) run('write', error.verify, accept); };
+        setRecovery({ message: 'Não foi possível confirmar a gravação.', retry: retryCheck });
+        Alert.alert('Não foi possível confirmar a gravação.', undefined, [
+          { text: 'Fechar', style: 'cancel' }, { text: 'Recarregar dados', onPress: retryCheck },
+        ]);
+      } else if (kind === 'refresh' && restricted) {
+        Alert.alert('Não foi possível atualizar os dados do treino.', undefined, [{ text: 'Fechar' }]);
+      } else if (kind === 'open' || kind === 'refresh') {
+        setRecovery({ message: kind === 'open' ? 'Não foi possível abrir o aplicativo.' :
+          'Não foi possível atualizar os dados do treino.', retry: retry! });
+      } else if (error instanceof CadenceError || error instanceof WorkoutRuleError) {
+        Alert.alert(error instanceof CadenceError ? 'Cadência indisponível' : 'Alteração indisponível',
+          error.message, [{ text: 'Fechar' }], { cancelable: true });
+      } else if (retry) {
+        Alert.alert('Não foi possível carregar os dados.', undefined, [
+          { text: 'Cancelar', style: 'cancel', onPress: cancel },
+          { text: 'Tentar novamente', onPress: retry },
+        ], { cancelable: true, onDismiss: cancel });
+      } else {
+        Alert.alert('Não foi possível salvar as alterações.', undefined, [{ text: 'Fechar' }], { cancelable: true });
+      }
+    }
+    void operations.run(kind, task, accept, loading => {
+      setBusy(loading);
+      if (loading) setRecovery(undefined);
+    }, failure, () => {
+      Alert.alert('Não foi possível atualizar a tela.', 'Confira os dados recarregados antes de continuar.', [{ text: 'Fechar' }]);
+      refresh();
+    });
+  }
+
+  const perform: Perform = (task, accept, kind = 'write') => {
+    if (!failed && (!restricted || kind === 'read')) run(kind, task, accept);
   };
 
   useEffect(() => {
-    run(loadWorkout, (data) => {
-      updateLibrary(data);
-      setSession(data.session);
-      setBlockedSession(data.blockedSession);
-      setBlockedPlanId(data.blockedPlanId);
-      setActivity(data.activity);
-    });
+    run('open', loadWorkout, hydrate);
+    return () => operations.reset();
   }, []);
 
+  function leaveRecovery() {
+    confirmLeave(() => {
+      if (operations.busy) return;
+      operations.reset();
+      setRecovery(undefined);
+      setRestricted(true);
+      selectObjective(undefined);
+      setScreen('home');
+    });
+  }
+
   function goBack() {
-    if (running.current || retry.current) return;
+    if (operations.cancelRead()) return setBusy(false);
+    if (operations.busy) return;
+    if (failed) return leaveRecovery();
+    if (screen === 'summary' && reviewSelection && reviewState === 'open') {
+      return confirmLeave(() => setScreen(libraryScreen()));
+    }
+    if (dirty.current && (screen === 'objectiveEditor' || (screen === 'active' && !showExercises))) {
+      return confirmLeave(() => {
+        if (!operations.busy) setScreen(libraryScreen());
+      });
+    }
+    operations.reset();
     if (screen === 'active') {
       Keyboard.dismiss();
       if (showExercises) setShowExercises(false);
@@ -200,23 +271,24 @@ function WorkoutApp() {
   }
 
   useEffect(() => {
-    if (screen === 'editor' || (screen === 'home' && !busy && !failed)) return;
+    if (screen === 'editor') return;
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (screen === 'home' && !operations.busy && (!failed || !plans)) return false;
       goBack();
       return true;
     });
     return () => back.remove();
-  }, [screen, selectedObjective, busy, failed, showExercises, detail]);
+  }, [screen, selectedObjective, busy, failed, showExercises, detail, reviewSelection, reviewState]);
 
   function openWorkout(planId: number) {
-    perform(async () => {
-      const active = await startWorkout(planId);
-      return { active, previous: await loadPrevious(active.id) };
-    }, (data) => {
-      setSession(data.active);
-      setPrevious(data.previous);
-      setShowExercises(!nextSessionSet(data.active) && data.active.exercises.some(item => item.skipped));
-      setScreen('active');
+    perform(() => startWorkout(planId), active => {
+      setSession(active);
+      // The session already exists even if its references cannot be loaded.
+      queueMicrotask(() => run('read', () => loadPrevious(active.id), references => {
+        setPrevious(references);
+        setShowExercises(!nextSessionSet(active) && active.exercises.some(item => item.skipped));
+        setScreen('active');
+      }));
     });
   }
 
@@ -227,7 +299,7 @@ function WorkoutApp() {
       setEditing(plan);
       setEditorDraft(draft);
       setScreen('editor');
-    });
+    }, 'read');
   }
 
   function copyPlan(id: number) {
@@ -242,7 +314,7 @@ function WorkoutApp() {
   }
 
   function finish(review: () => void) {
-    if (!session || running.current || retry.current) return;
+    if (!session || operations.busy || failed) return;
     const id = session.id;
     const pending = session.sets.filter(isSetPending).length;
     const confirm = (mode: Parameters<typeof finishWorkout>[1]) => {
@@ -291,6 +363,8 @@ function WorkoutApp() {
   }
 
   function openHistory() {
+    if (operations.busy || failed) return;
+    if (screen === 'summary' && reviewSelection && reviewState === 'open') return confirmLeave(() => showHistory(false));
     showHistory(false);
   }
 
@@ -301,7 +375,7 @@ function WorkoutApp() {
       setHistoryPlan(undefined);
       setHistoryObjective(undefined);
       setScreen('history');
-    });
+    }, 'read');
   }
 
   function openStatistics() {
@@ -314,7 +388,7 @@ function WorkoutApp() {
       setStatistics(data);
       setStatisticsPeriod(period);
       setScreen('statistics');
-    });
+    }, 'read');
   }
 
   function openEntry(entry: WorkoutReport) {
@@ -322,26 +396,31 @@ function WorkoutApp() {
       if (!stored) return;
       setDetail({ entry, session: stored, origin: screen === 'summary' || screen === 'statistics' ? screen : 'history' });
       setScreen('detail');
-    });
+    }, 'read');
   }
 
   function openObjective(id: number | null) {
-    if (running.current || retry.current) return;
+    if (operations.busy || failed) return;
     selectObjective(id);
     setScreen('objective');
   }
 
   function editObjective(item?: Objective) {
-    if (running.current || retry.current) return;
+    if (operations.busy || failed) return;
     setEditingObjective(item);
     setScreen('objectiveEditor');
   }
 
   let content;
-  if (!plans) {
+  if (restricted && screen === 'home') {
+    content = <View style={styles.loadingBox}>
+      <Copy>Recarregue os dados antes de continuar.</Copy>
+      <Button disabled={busy} label="Recarregar dados" onPress={refresh} />
+    </View>;
+  } else if (!plans) {
     content = <View style={styles.loadingBox}><Copy>{failed ? 'Treino indisponível.' : 'Carregando treino…'}</Copy></View>;
   } else if (screen === 'objectiveEditor') {
-    content = <ObjectiveEditor objective={editingObjective} objectives={objectives} busy={busy || failed}
+    content = <ObjectiveEditor dirty={dirty} objective={editingObjective} objectives={objectives} busy={busy || failed}
       onBack={goBack} onSave={(name) => {
         perform(() => saveObjective(editingObjective?.id, name), (updated) => {
           updateLibrary(updated);
@@ -351,7 +430,7 @@ function WorkoutApp() {
   } else if (screen === 'editor') {
     content = <PlanEditor plans={plans} activity={activity} plan={editing} initialObjective={objective?.name} initialDraft={editorDraft}
       objectives={objectives.map((item) => item.name)}
-      busy={busy || failed} onBack={goBack}
+      busy={busy || failed} onBack={failed ? leaveRecovery : goBack} recovering={failed}
       onSaveDraft={(draft) => {
         const objectiveId = objectives.find((item) => objectiveKey(item.name) === objectiveKey(draft.objective))?.id;
         return savePlanDraft(draftScope, { draft, objectiveId });
@@ -368,7 +447,7 @@ function WorkoutApp() {
         });
       }} />;
   } else if (screen === 'active' && session) {
-    content = <ActiveWorkout key={session.id} session={session} previous={previous} setPrevious={setPrevious} perform={perform}
+    content = <ActiveWorkout dirty={dirty} recovery={recovery} key={session.id} session={session} previous={previous} setPrevious={setPrevious} perform={perform}
       busy={busy || failed} update={setSession} showExercises={showExercises}
       onOpenExercise={() => setShowExercises(false)} onShowExercises={() => {
         Keyboard.dismiss();
@@ -393,7 +472,7 @@ function WorkoutApp() {
   } else if (screen === 'statistics' && statistics) {
     content = <Statistics onCalendar={() => showHistory(true)} onOpen={openEntry} data={statistics} period={statisticsPeriod} busy={busy || failed}
       onPeriod={changeStatisticsPeriod} onBack={goBack} onSelect={(exercise) => {
-      if (running.current || retry.current) return;
+      if (operations.busy || failed) return;
       setStatisticsExercise(exercise);
       setScreen('statisticsExercise');
     }} />;
@@ -462,7 +541,7 @@ function WorkoutApp() {
       onAssign={(id, destination) => perform(() => assignPlan(id, destination), updateLibrary)} />;
   } else {
     content = <Home blockedPlans={blockedPlans} blockedSession={blockedSession} objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
-      onArchived={() => setScreen('archive')} onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
+      onArchived={() => { if (!operations.busy) setScreen('archive'); }} onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
       onStart={openWorkout} />;
   }
 
@@ -472,9 +551,10 @@ function WorkoutApp() {
     : screen === 'home' || screen === 'archive' || screen === 'objective' ? 'plans' : undefined;
 
   return <View style={[styles.app, width >= 600 && styles.wide]}>
-    {failed && <View style={styles.saveError}>
-      <Copy style={styles.error} accessibilityRole="alert">Não foi possível concluir a operação no aparelho.</Copy>
-      <Button compact label="Tentar novamente" onPress={() => retry.current?.()} />
+    {recovery && <View style={styles.saveError}>
+      <Copy style={styles.error} accessibilityRole="alert">{recovery.message}</Copy>
+      <Button compact label={plans ? 'Recarregar dados' : 'Tentar novamente'} onPress={recovery.retry} />
+      {!!plans && !restricted && <Button compact label="Voltar" onPress={leaveRecovery} />}
     </View>}
     <Reveal key={screen} duration={motion.screen} style={styles.flex}>{content}</Reveal>
     {session && screen === 'objective' && <View style={styles.footer}>
@@ -483,7 +563,7 @@ function WorkoutApp() {
     </View>}
     {plans && section && <View accessibilityRole="tablist" style={styles.sectionTabs}>
       {([
-        { id: 'plans', label: 'Fichas', icon: ClipboardList, open: () => setScreen(libraryScreen()) },
+        { id: 'plans', label: 'Fichas', icon: ClipboardList, open: () => { if (!operations.busy) setScreen(libraryScreen()); } },
         { id: 'history', label: 'Histórico', icon: History, open: openHistory },
         { id: 'statistics', label: 'Evolução', icon: ChartColumn, open: openStatistics },
       ] as const).map(({ id, label, icon: Icon, open }) => <Touch key={id} accessibilityRole="tab"
@@ -708,19 +788,25 @@ function ExerciseNote({ text, previous = false }: { text: string; previous?: boo
   </View>;
 }
 
-function NoteEditor({ note, close, save }: {
+function NoteEditor({ note, close: dismiss, save, busy, recovery }: {
+  busy: boolean; recovery?: { retry: () => void };
   note: string | null; close: () => void; save: (text: string) => void;
 }) {
   const [text, setText] = useState(note ?? '');
+  function close() {
+    if (busy && !recovery) return;
+    if (text === (note ?? '')) dismiss();
+    else confirmLeave(dismiss);
+  }
   return <LibrarySheet title={note ? 'Editar observação' : 'Adicionar observação'} close={close}
     footer={<View style={styles.tableTitle}>
       <Button style={styles.flex} label="Cancelar" onPress={close} />
-      <Button style={styles.flex} primary label="Salvar" disabled={!text.trim()} onPress={() => save(text)} />
+      <Button style={styles.flex} primary label={recovery ? "Recarregar dados" : "Salvar"} disabled={!recovery && (busy || !text.trim())} onPress={recovery?.retry ?? (() => save(text))} />
     </View>}>
-    <Field accessibilityLabel="Observação" multiline maxLength={500} value={text} onChangeText={setText}
+    <Field editable={!busy} accessibilityLabel="Observação" multiline maxLength={500} value={text} onChangeText={setText}
       style={[styles.input, { height: 104, textAlignVertical: 'top' }]} />
     <Copy style={styles.numbers}>{text.length}/500</Copy>
-    {note && <Button compact variant="danger" icon={Trash2} label="Excluir observação"
+    {note && <Button disabled={busy} compact variant="danger" icon={Trash2} label="Excluir observação"
       onPress={() => Alert.alert('Excluir observação?', 'Apenas a observação desta execução será removida.', [
         { text: 'Cancelar', style: 'cancel' }, { text: 'Excluir', style: 'destructive', onPress: () => save('') },
       ])} />}
@@ -1093,10 +1179,14 @@ function GuideCard({ title, children }: { title: string; children: string }) {
 }
 
 
-function ObjectiveEditor({ objective, objectives, busy, onBack, onSave }: {
-  objective?: Objective; objectives: Objective[]; busy: boolean; onBack: () => void; onSave: (name: string) => void;
+function ObjectiveEditor({ dirty, objective, objectives, busy, onBack, onSave }: {
+  dirty: { current: boolean }; objective?: Objective; objectives: Objective[]; busy: boolean; onBack: () => void; onSave: (name: string) => void;
 }) {
   const [name, setName] = useState(objective?.name ?? '');
+  useEffect(() => {
+    dirty.current = name !== (objective?.name ?? '');
+    return () => { dirty.current = false; };
+  }, [name, objective, dirty]);
   const [error, setError] = useState<string>();
 
   function save() {
@@ -1492,8 +1582,8 @@ function ExerciseHistory({ exercise, onBack, backLabel = 'Voltar à biblioteca',
 
 type ExerciseSelection = { libraryId: number; name: string };
 
-function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, objectives, busy, onBack, onSaveDraft, onDiscardDraft, onSave }: {
-  plans: Plan[]; activity: PlanActivity[]; plan?: Plan; initialObjective?: string; initialDraft?: PlanDraft; objectives: string[]; busy: boolean;
+function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, objectives, busy, recovering, onBack, onSaveDraft, onDiscardDraft, onSave }: {
+  plans: Plan[]; activity: PlanActivity[]; plan?: Plan; initialObjective?: string; initialDraft?: PlanDraft; recovering: boolean; objectives: string[]; busy: boolean;
   onBack: () => void; onSaveDraft: (draft: PlanDraft) => Promise<void>; onDiscardDraft: () => void; onSave: (draft: PlanDraft) => void;
 }) {
   const [name, setName] = useState(initialDraft?.name ?? plan?.name ?? '');
@@ -1607,12 +1697,15 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
   }
 
   function leave() {
+    if (recovering) return onBack();
     if (busy || picker) return;
     Keyboard.dismiss();
     const write = draft !== queuedDraft.current ? persistDraft() : pendingDraft.current;
     if (!write) return onBack();
     void write.then((saved) => {
-      if (saved && pendingDraft.current === write) onBack();
+      if (pendingDraft.current !== write) return;
+      if (saved) onBack();
+      else confirmLeave(() => { if (pendingDraft.current === write) onBack(); });
     });
   }
 
@@ -2212,17 +2305,24 @@ function WorkoutValueField({ increment = 1, onNext, field, value, label, inputRe
   </View>;
 }
 
-function ExtraForm({ title, last, rest, close, save }: {
+function ExtraForm({ title, last, rest, close: dismiss, save, busy, recovery }: {
+  busy: boolean; recovery?: { retry: () => void };
   title: string; last?: SetValues | null; rest?: number; close: () => void; save: (input: ExtraInput) => void;
 }) {
   const [input, setInput] = useState<ExtraInput>({
     count: '1', reps: '10', kg: '', rest: String(rest ?? DEFAULT_REST_SECONDS),
   });
+  const initial = useRef(input);
+  function close() {
+    if (busy && !recovery) return;
+    if (input === initial.current) dismiss();
+    else confirmLeave(dismiss);
+  }
   const error = validateExtra(input);
   function field(key: keyof ExtraInput, label: string) {
     return <View style={styles.flex}>
       <Copy>{label}</Copy>
-      <Field style={styles.input} accessibilityLabel={label} value={input[key]} selectTextOnFocus
+      <Field editable={!busy} style={styles.input} accessibilityLabel={label} value={input[key]} selectTextOnFocus
         keyboardType={key === 'kg' ? 'decimal-pad' : 'number-pad'}
         onChangeText={value => setInput(current => ({ ...current, [key]: value }))} />
     </View>;
@@ -2230,7 +2330,7 @@ function ExtraForm({ title, last, rest, close, save }: {
   return <LibrarySheet title={title} close={close}>
     {rest === undefined ? <>
       <Copy style={styles.blue}>Tradicional · Só neste treino</Copy>
-      {last && <Button compact label={'Usar último registro · ' + formatSet(last)}
+      {last && <Button disabled={busy} compact label={'Usar último registro · ' + formatSet(last)}
         onPress={() => setInput({ ...input, kg: formatKg(last.grams), reps: String(last.reps) })} />}
       <View style={styles.tableTitle}>{field('count', 'Séries')}{field('reps', 'Repetições')}</View>
     </> : <Copy>Vale para os próximos descansos deste exercício.</Copy>}
@@ -2239,8 +2339,8 @@ function ExtraForm({ title, last, rest, close, save }: {
       {field('rest', 'Descanso (s)')}
     </View>
     {error && <Copy accessibilityRole="alert" style={styles.error}>{error}</Copy>}
-    <Button primary disabled={!!error} label={rest === undefined ? 'Adicionar ao treino' : 'Salvar descanso'}
-      onPress={() => { Keyboard.dismiss(); save(input); }} />
+    <Button primary disabled={!recovery && (busy || !!error)} label={recovery ? "Recarregar dados" : rest === undefined ? 'Adicionar ao treino' : 'Salvar descanso'}
+      onPress={recovery?.retry ?? (() => { Keyboard.dismiss(); save(input); })} />
   </LibrarySheet>;
 }
 
@@ -2275,10 +2375,11 @@ function workoutOrder(session: Session) {
   return blocks;
 }
 
-function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, showExercises, onOpenExercise, onShowExercises, onBack, onFinish: requestFinish }: {
+function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perform, busy, update, showExercises, onOpenExercise, onShowExercises, onBack, onFinish: requestFinish }: {
   session: Session;
   previous: Awaited<ReturnType<typeof loadPrevious>>;
   setPrevious: (values: Awaited<ReturnType<typeof loadPrevious>>) => void;
+  dirty: { current: boolean }; recovery?: { retry: () => void };
   perform: Perform;
   busy: boolean;
   update: (session: Session) => void;
@@ -2304,7 +2405,7 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
       scroll.current?.scrollTo({ y: 0, animated: false });
     });
   }
-  const [selected, select] = useState(firstPending?.exercise ?? skipped[0]?.position ?? session.exercises.at(-1)!.position);
+  const [selection, select] = useState(firstPending?.exercise ?? skipped[0]?.position ?? session.exercises.at(-1)!.position);
   const [rowId, setRowId] = useState<number>();
   const [selectedRound, setSelectedRound] = useState<number>();
   const [reviewRounds, setReviewRounds] = useState(false);
@@ -2317,6 +2418,14 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
   const [drafts, setDrafts] = useState<Record<number, SetInput>>({});
   const [unsaved, setUnsaved] = useState<Record<number, SetInput | undefined>>({});
   const [error, setError] = useState<{ field: keyof SetInput; message: string }>();
+  const edits = useRef(new Map<number, SetInput>());
+  useEffect(() => {
+    dirty.current = session.sets.some(set => {
+      const input = drafts[set.id];
+      return input && isSetPending(set) && (edits.current.has(set.id) || unsaved[set.id] || validateSet(input.kg, input.reps));
+    });
+    return () => { dirty.current = false; };
+  }, [dirty, drafts, session, unsaved]);
   const [savingSet, setSavingSet] = useState(false);
   const [reviewId, setReviewId] = useState<number>();
   const [stageHistory, setStageHistory] = useState<number>();
@@ -2374,6 +2483,7 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
 
   const count = session.sets.filter(isSetComplete).length;
   const partialCount = session.sets.filter((set) => set.stoppedAt !== null).length;
+  const selected = session.exercises.some(item => item.position === selection) ? selection : session.exercises[0].position;
   const index = session.exercises.findIndex((item) => item.position === selected);
   const exercise = session.exercises[index];
   const reference = exercise.libraryId === null ? undefined : previous.get(exercise.libraryId);
@@ -2453,17 +2563,22 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
   }
 
   function persistEdit(set: TrainingSet, input: SetInput) {
+    edits.current.set(set.id, input);
+    dirty.current = true;
     // Queue valid edits immediately so navigation and completion read them in order.
     void saveSet(session.id, set.id, input, false, currentStep(set)?.step ?? 0).then(() => {
-      setUnsaved((current) => current[set.id] ? { ...current, [set.id]: undefined } : current);
+      if (edits.current.get(set.id) !== input) return;
+      edits.current.delete(set.id);
+      setUnsaved(current => ({ ...current, [set.id]: undefined }));
     }).catch(() => {
-      setUnsaved((current) => ({ ...current, [set.id]: input }));
+      if (edits.current.get(set.id) === input) setUnsaved(current => ({ ...current, [set.id]: input }));
     });
   }
 
   function editValues(set: TrainingSet, patch: Partial<SetInput>) {
     if (busy) return;
     const input = { ...inputFor(set), ...patch };
+    edits.current.set(set.id, input);
     setDrafts((current) => ({ ...current, [set.id]: input }));
     setError(undefined);
     if (!validateSet(input.kg, input.reps)) persistEdit(set, input);
@@ -2491,6 +2606,11 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
       }
     }, ({ session: next, personalRecord }) => {
       update(next);
+      const saved = next.sets.find((item) => item.id === set.id)!;
+      const completedAt = step === 0 ? saved.completedAt : saved.drops.find((item) => item.step === step)?.completedAt;
+      if (completedAt == null) return;
+      edits.current.delete(set.id);
+      setUnsaved(current => ({ ...current, [set.id]: undefined }));
       setDrafts((current) => {
         const remaining = { ...current };
         delete remaining[set.id];
@@ -2498,9 +2618,6 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
       });
       setReviewId(undefined);
       setRecordNotice(personalRecord ? { setId: set.id } : undefined);
-      const saved = next.sets.find((item) => item.id === set.id)!;
-      const completedAt = step === 0 ? saved.completedAt : saved.drops.find((item) => item.step === step)?.completedAt;
-      if (completedAt == null) return;
       if (vibrateOnSave) Vibration.vibrate(40);
       setRemoved(undefined);
       setUndo({ setId: saved.id, step, completedAt });
@@ -2606,16 +2723,18 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
   return (
     <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       {order && <ReorderList title="Reordenar exercícios" items={order}
-        onClose={() => setOrder(undefined)}
+        onClose={() => { if (!busy || recovery) setOrder(undefined); }}
         onMove={(from, to) => {
+          if (busy) return;
           const next = [...order];
           next.splice(to, 0, ...next.splice(from, 1));
           setOrder(next);
         }}
         onSave={() => {
+          if (recovery) return recovery.retry();
           if (busy) return;
-          setOrder(undefined);
           perform(() => reorderExercises(session.id, order.flatMap(block => block.ids)), next => {
+            setOrder(undefined);
             select(next.exercises.find(item => item.id === exercise.id)!.position);
             update(next);
           });
@@ -2623,27 +2742,31 @@ function ActiveWorkout({ session, previous, setPrevious, perform, busy, update, 
       {adding && <ExercisePicker allowMultiple={false} onClose={() => setAdding(false)}
         onSelect={([item]) => {
           setAdding(false);
-          perform(() => lastTraditionalSet(item.id), last => setExtra({ item, last }));
+          perform(() => lastTraditionalSet(item.id), last => setExtra({ item, last }), 'read');
         }} />}
-      {extra && <ExtraForm title={extra.item.name} last={extra.last} close={() => setExtra(undefined)}
+      {extra && <ExtraForm busy={busy} recovery={recovery} title={extra.item.name} last={extra.last} close={() => setExtra(undefined)}
         save={input => {
-          setExtra(undefined);
           perform(() => addExercise(session.id, extra.item.id, input), result => {
+            setExtra(undefined);
             update(result.session);
             setPrevious(result.previous);
             move(result.session.exercises.at(-1)!.position);
             onOpenExercise();
           });
         }} />}
-      {editingRest && <ExtraForm title={exercise.name} rest={exercise.rest} close={() => setEditingRest(false)}
+      {editingRest && <ExtraForm busy={busy} recovery={recovery} title={exercise.name} rest={exercise.rest} close={() => setEditingRest(false)}
         save={input => {
-          setEditingRest(false);
-          perform(() => updateExtraRest(session.id, exercise.id, Number(input.rest)), update);
+          perform(() => updateExtraRest(session.id, exercise.id, Number(input.rest)), next => {
+            setEditingRest(false);
+            update(next);
+          });
         }} />}
-      {editingNote && <NoteEditor key={exercise.id} note={exercise.note} close={() => setEditingNote(false)}
+      {editingNote && <NoteEditor busy={busy} recovery={recovery} key={exercise.id} note={exercise.note} close={() => setEditingNote(false)}
         save={text => {
-          setEditingNote(false);
-          perform(() => saveExerciseNote(session.id, exercise.id, exercise.libraryId, text), update);
+          perform(() => saveExerciseNote(session.id, exercise.id, exercise.libraryId, text), next => {
+            setEditingNote(false);
+            update(next);
+          });
         }} />}
       {replacing && <ExercisePicker replacing={exercise} allowMultiple={false} onClose={() => setReplacing(false)}
         onSelect={([item]) => {

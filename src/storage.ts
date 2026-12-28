@@ -335,6 +335,17 @@ async function open() {
   }
 }
 
+// The receipt lives only on this connection. It commits or rolls back with
+// the command. Never inspect it while an uncommitted transaction is visible.
+let receipt = 0;
+let checkPending: (() => Promise<void>) | undefined;
+
+export class UnconfirmedWrite<T> extends Error {
+  constructor(readonly verify: () => Promise<T>) { super(); }
+}
+
+export class WorkoutRuleError extends Error {}
+
 // All reads and writes share this queue, including reads during a transaction.
 function access<T>(task: (db: SQLiteDatabase) => Promise<T>, write = false): Promise<T> {
   const operation = queue.then(async () => {
@@ -342,9 +353,47 @@ function access<T>(task: (db: SQLiteDatabase) => Promise<T>, write = false): Pro
       connection = undefined;
       throw error;
     }));
+    await checkPending?.();
     if (!write) return task(db);
     let result!: T;
-    await db.withTransactionAsync(async () => { result = await task(db); });
+    if (!receipt) await db.execAsync('CREATE TEMP TABLE IF NOT EXISTS write_receipt (id INTEGER PRIMARY KEY, token INTEGER); DELETE FROM temp.write_receipt');
+    const token = ++receipt;
+    let completed = false;
+    try {
+      await db.withTransactionAsync(async () => {
+        result = await task(db);
+        await db.runAsync('INSERT OR REPLACE INTO temp.write_receipt VALUES (1, ?)', token);
+        completed = true;
+      });
+    } catch (error) {
+      let committed = false;
+      checkPending = async () => {
+        try {
+          if (await db.isInTransactionAsync()) await db.execAsync('ROLLBACK');
+          if (completed) {
+            const row = await db.getFirstAsync<{ token: number }>('SELECT token FROM temp.write_receipt WHERE id=1');
+            committed = row?.token === token;
+          }
+          checkPending = undefined;
+        } catch {
+          throw new Error('Verificação indisponível');
+        }
+      };
+      const resolve = () => {
+        if (!committed) throw error;
+        return result;
+      };
+      try {
+        await checkPending();
+      } catch {
+        const verify = (): Promise<T> => access(async () => resolve()).catch(reason => {
+          if (checkPending) throw new UnconfirmedWrite<T>(verify);
+          throw reason;
+        });
+        throw new UnconfirmedWrite<T>(verify);
+      }
+      return resolve();
+    }
     return result;
   });
   queue = operation.then(() => {}, () => {});
@@ -394,7 +443,7 @@ export function classifyLibraryExercise(id: number, muscleGroup: MuscleGroup) {
   return access(async (db) => {
     await db.runAsync('UPDATE exercise_library SET muscleGroup = ? WHERE id = ?', muscleGroup, id);
     const item = await db.getFirstAsync<LibraryExercise>('SELECT id, name, muscleGroup FROM exercise_library WHERE id = ?', id);
-    if (!item) throw new Error('Exercício indisponível na biblioteca.');
+    if (!item) throw new WorkoutRuleError('Exercício indisponível na biblioteca.');
     return item;
   }, true);
 }
@@ -405,7 +454,7 @@ async function capture(db: SQLiteDatabase, planId: number, startedAt: number, le
   const objective = legacy ? '' : 'LEFT JOIN objective o ON o.id = p.objectiveId';
   const created = await db.runAsync(`INSERT INTO session (planId, name, division, objective, startedAt)
     SELECT p.id, p.name, p.division, ${title}, ? FROM plan p ${objective} WHERE p.id = ?${legacy ? '' : ' AND p.archivedAt IS NULL'}`, startedAt, planId);
-  if (!created.changes) throw new Error('Ficha indisponível');
+  if (!created.changes) throw new WorkoutRuleError('Ficha indisponível');
   const id = created.lastInsertRowId;
   if (!legacy) await db.runAsync(
     'UPDATE session SET objectiveId = (SELECT objectiveId FROM plan WHERE id = ?) WHERE id = ?', planId, id);
@@ -415,7 +464,7 @@ async function capture(db: SQLiteDatabase, planId: number, startedAt: number, le
   const sets = await db.runAsync(`INSERT INTO session_set
     (sessionId, exercise, number, targetGrams, targetReps, grams, reps)
     SELECT ?, exercise, number, grams, reps, grams, reps FROM plan_set WHERE planId = ?`, id, planId);
-  if (!sets.changes) throw new Error('Ficha sem séries');
+  if (!sets.changes) throw new WorkoutRuleError('Ficha sem séries');
   if (!legacy) {
     await db.runAsync(`INSERT INTO session_circuit (sessionId, position, size, rounds, rest)
       SELECT ?, position, size, rounds, rest FROM plan_circuit WHERE planId = ?`, id, planId);
@@ -446,7 +495,7 @@ async function capture(db: SQLiteDatabase, planId: number, startedAt: number, le
       UNION ALL SELECT setId, step + 1, total, reps FROM blocks WHERE step < total
     ) INSERT INTO session_drop (setId, step, targetReps, reps)
       SELECT setId, step, reps, reps FROM blocks`, planId, id);
-    if (!plan) throw new Error('Ficha indisponível');
+    if (!plan) throw new WorkoutRuleError('Ficha indisponível');
     const rows = await db.getAllAsync<{ id: number; exercise: number }>(
       'SELECT id, exercise FROM session_set WHERE sessionId = ? ORDER BY number', id);
     const setIds = Object.fromEntries(plan.exercises.map(e =>
@@ -734,7 +783,7 @@ export function movePlanInObjective(objectiveId: number, planId: number, directi
     const available = new Set(plans.map(plan => plan.id));
     const ordered = members.filter(plan => available.has(plan.id));
     const index = ordered.findIndex((plan) => plan.id === planId);
-    if (index < 0) throw new Error('Ficha indisponível neste objetivo.');
+    if (index < 0) throw new WorkoutRuleError('Ficha indisponível neste objetivo.');
     const neighbor = ordered[index + direction];
     if (neighbor) {
       await db.runAsync('UPDATE plan SET objectivePosition = NULL WHERE id = ?', planId);
@@ -781,7 +830,7 @@ export function archivePlan(id: number) {
     await readPlans(db, id);
     const result = await db.runAsync(`UPDATE plan SET archivedAt = ? WHERE id = ? AND archivedAt IS NULL
       AND NOT EXISTS (SELECT 1 FROM session WHERE planId = plan.id AND endedAt IS NULL)`, Date.now(), id);
-    if (!result.changes) throw new Error('Ficha indisponível ou em treino');
+    if (!result.changes) throw new WorkoutRuleError('Ficha indisponível ou em treino');
     return readLibrary(db);
   }, true);
 }
@@ -792,7 +841,7 @@ export function restorePlan(id: number) {
     const plan = await db.getFirstAsync<{ name: string; objectiveId: number | null }>(
       `SELECT p.name, o.id AS objectiveId FROM plan p LEFT JOIN objective o ON o.id = p.objectiveId
        WHERE p.id = ? AND p.archivedAt IS NOT NULL`, id);
-    if (!plan) throw new Error('Ficha indisponível');
+    if (!plan) throw new WorkoutRuleError('Ficha indisponível');
     const name = await availableName(db, plan.objectiveId, plan.name);
     await db.runAsync(`UPDATE plan SET archivedAt = NULL, name = ?, objectiveId = ?,
       objectivePosition = CASE WHEN ? IS NULL THEN NULL ELSE objectivePosition END WHERE id = ?`,
@@ -835,7 +884,7 @@ export function saveObjective(id: number | undefined, input: string) {
       await db.runAsync('INSERT INTO objective (name, nameKey) VALUES (?, ?)', name, key);
     } else {
       const result = await db.runAsync('UPDATE objective SET name = ?, nameKey = ? WHERE id = ?', name, key, id);
-      if (!result.changes) throw new Error('Objetivo indisponível');
+      if (!result.changes) throw new WorkoutRuleError('Objetivo indisponível');
     }
     return readLibrary(db);
   }, true);
@@ -845,7 +894,7 @@ export function savePlan(id: number | undefined, draft: PlanDraft, draftScope?: 
   return access(async (db) => {
     checkDraftTempo(draft);
     const error = validatePlan(draft);
-    if (error) throw new Error(error);
+    if (error) throw new WorkoutRuleError(error);
 
     const name = draft.name.trim();
     const objectiveId = await findOrCreateObjective(db, draft.objective);
@@ -859,7 +908,7 @@ export function savePlan(id: number | undefined, draft: PlanDraft, draftScope?: 
     } else {
       planId = id;
       [original] = await readPlans(db, id);
-      if (!original || original.archivedAt !== null) throw new Error('Ficha indisponível');
+      if (!original || original.archivedAt !== null) throw new WorkoutRuleError('Ficha indisponível');
       await db.runAsync('UPDATE plan SET name = ? WHERE id = ?', name, planId);
       if (original.objectiveId !== objectiveId) {
         const position = await nextObjectivePosition(db, objectiveId);
@@ -896,9 +945,9 @@ async function writePlanBlocks(db: SQLiteDatabase, planId: number, draft: PlanDr
   for (const [position, exercise] of exercises.entries()) {
     const existing = original?.exercises.find((item) => item.id === exercise.id && item.libraryId === exercise.libraryId);
     const libraryItem = await db.getFirstAsync<Pick<LibraryExercise, 'id' | 'name'>>('SELECT id, name FROM exercise_library WHERE id = ?', exercise.libraryId);
-    if (!libraryItem) throw new Error('Exercício indisponível na biblioteca.');
+    if (!libraryItem) throw new WorkoutRuleError('Exercício indisponível na biblioteca.');
     const guidance = exercise.guidance?.trim() || null;
-    if (guidance && guidance.length > 500) throw new Error('Limite de 500 caracteres na orientação da ficha');
+    if (guidance && guidance.length > 500) throw new WorkoutRuleError('Limite de 500 caracteres na orientação da ficha');
     const tempo = exercise.tempo;
     await db.runAsync(`INSERT INTO plan_exercise (planId, position, id, name, detail, rest, restPauseSeconds, restPauseBlocks, tempo, libraryId, guidance)
       VALUES (?, ?, COALESCE(?, 'local-' || lower(hex(randomblob(16)))), ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -972,7 +1021,7 @@ export function updateFromWorkout(id: number, selection: Selection) {
     const review = await readReview(db, id);
     if (!review || review.conflict) return null;
     const { draft, effective, error } = previewPlan(review.diff, selection);
-    if (!effective || error) throw new Error(error || 'Selecione uma alteração.');
+    if (!effective || error) throw new WorkoutRuleError(error || 'Selecione uma alteração.');
     const plan = review.diff.base.plan;
     await writePlanBlocks(db, plan.id, draft, plan);
     await db.runAsync('DELETE FROM plan_baseline WHERE sessionId = ?', id);
@@ -985,7 +1034,7 @@ export function duplicatePlan(id: number) {
     await readPlans(db, id);
     const original = await db.getFirstAsync<{ name: string; objectiveId: number | null }>(
       'SELECT p.name, o.id AS objectiveId FROM plan p LEFT JOIN objective o ON o.id = p.objectiveId WHERE p.id = ?', id);
-    if (!original) throw new Error('Ficha indisponível para duplicação');
+    if (!original) throw new WorkoutRuleError('Ficha indisponível para duplicação');
     const position = await nextObjectivePosition(db, original.objectiveId);
     const name = await availableName(db, original.objectiveId, original.name, true);
     const copyId = await nextPlanId(db);
@@ -1016,7 +1065,7 @@ export function startWorkout(planId: number) {
 function editActiveSession<T>(id: number, change: (db: SQLiteDatabase, session: Session) => Promise<T>) {
   return access(async (db) => {
     const active = await readSession(db);
-    if (active?.id !== id) throw new Error('Sessão indisponível');
+    if (active?.id !== id) throw new WorkoutRuleError('Sessão indisponível');
     return change(db, active);
   }, true);
 }
@@ -1038,14 +1087,14 @@ export function lastTraditionalSet(libraryId: number) {
 export function addExercise(id: number, libraryId: number, input: ExtraInput) {
   return editActiveSession(id, async (db, active) => {
     const error = validateExtra(input);
-    if (error) throw new Error(error);
+    if (error) throw new WorkoutRuleError(error);
     const { grams, reps } = parseSet(input);
     const position = active.exercises.reduce((max, item) => Math.max(max, item.position), -1) + 1;
     const inserted = await db.runAsync(`INSERT INTO session_exercise
       (sessionId, position, id, libraryId, name, detail, rest)
       SELECT ?, ?, 'extra-' || lower(hex(randomblob(16))), id, name, '', ?
       FROM exercise_library WHERE id = ?`, id, position, Number(input.rest), libraryId);
-    if (!inserted.changes) throw new Error('Exercício indisponível');
+    if (!inserted.changes) throw new WorkoutRuleError('Exercício indisponível');
     for (let number = 1; number <= Number(input.count); number++) {
       await db.runAsync(`INSERT INTO session_set
         (sessionId, exercise, number, targetGrams, targetReps, grams, reps)
@@ -1061,12 +1110,12 @@ export function reorderExercises(id: number, ids: string[]) {
     const positions = new Map(active.exercises.map(item => [item.position, order.get(item.id)]));
     if (ids.length !== active.exercises.length || order.size !== ids.length ||
         new Set(positions.values()).size !== ids.length || [...positions.values()].includes(undefined)) {
-      throw new Error('Ordem de exercícios inválida');
+      throw new WorkoutRuleError('Ordem de exercícios inválida');
     }
     for (const circuit of active.circuits) {
       for (let i = 1; i < circuit.size; i++) {
         if (positions.get(circuit.position + i) !== positions.get(circuit.position)! + i)
-          throw new Error('Mantenha as estações do circuito juntas e na ordem original');
+          throw new WorkoutRuleError('Mantenha as estações do circuito juntas e na ordem original');
       }
     }
     await db.runAsync(`UPDATE session_exercise AS e SET displayOrder = j.key
@@ -1077,7 +1126,7 @@ export function reorderExercises(id: number, ids: string[]) {
 export function removeExtra(id: number, exerciseId: string) {
   return changeSession(id, async (db, active) => {
     const item = active.exercises.find(e => e.id === exerciseId);
-    if (!item || !canRemoveExtra(active, item)) throw new Error('Remoção indisponível');
+    if (!item || !canRemoveExtra(active, item)) throw new WorkoutRuleError('Remoção indisponível');
     // Positions are stable keys for sets and circuits. Leave gaps after deletion.
     await db.runAsync('DELETE FROM session_exercise WHERE sessionId = ? AND position = ?', id, item.position);
   });
@@ -1096,7 +1145,7 @@ export function updateExtraRest(id: number, exerciseId: string, seconds: number)
   return changeSession(id, async (db, active) => {
     const item = active.exercises.find(e => e.id === exerciseId);
     if (!item?.id.startsWith('extra-') || !Number.isInteger(seconds) || seconds < 0 || seconds > 999999999)
-      throw new Error('Descanso inválido');
+      throw new WorkoutRuleError('Descanso inválido');
     await db.runAsync('UPDATE session_exercise SET rest = ? WHERE sessionId = ? AND position = ?',
       seconds, id, item.position);
   });
@@ -1105,10 +1154,10 @@ export function updateExtraRest(id: number, exerciseId: string, seconds: number)
 export function saveExerciseNote(id: number, exerciseId: string, libraryId: number | null, value: string) {
   return changeSession(id, async (db) => {
     const note = value.trim();
-    if (note.length > 500) throw new Error('Limite de 500 caracteres');
+    if (note.length > 500) throw new WorkoutRuleError('Limite de 500 caracteres');
     const result = await db.runAsync(`UPDATE session_exercise SET note = ?
       WHERE sessionId = ? AND id = ? AND libraryId IS ?`, note || null, id, exerciseId, libraryId);
-    if (result.changes !== 1) throw new Error('Exercício indisponível');
+    if (result.changes !== 1) throw new WorkoutRuleError('Exercício indisponível');
   });
 }
 
@@ -1116,9 +1165,9 @@ export function replaceExercise(id: number, position: number, libraryId: number,
   return editActiveSession(id, async (db, active) => {
     const current = active.exercises.find(item => item.position === position);
     if (!current || current.note !== confirmedNote || !canReplaceExercise(active, position) || current.libraryId === libraryId)
-      throw new Error('Substituição indisponível');
+      throw new WorkoutRuleError('Substituição indisponível');
     const item = await db.getFirstAsync<{ name: string }>('SELECT name FROM exercise_library WHERE id = ?', libraryId);
-    if (!item) throw new Error('Exercício indisponível');
+    if (!item) throw new WorkoutRuleError('Exercício indisponível');
     await db.runAsync(`UPDATE session_exercise SET
       originalLibraryId = CASE WHEN originalName IS NULL THEN libraryId ELSE originalLibraryId END,
       note = NULL, originalName = COALESCE(originalName, name), libraryId = ?, name = ?
@@ -1133,9 +1182,9 @@ export function applyLoad(id: number, sourceId: number, grams: number, ids: numb
   return changeSession(id, async (db, session) => {
     const source = session.sets.find(set => set.id === sourceId);
     if (!source || circuitFor(session.circuits, source.exercise) || !Number.isSafeInteger(grams) || grams < 0)
-      throw new Error('Carga indisponível');
+      throw new WorkoutRuleError('Carga indisponível');
     const targets = loadTargets(session.sets, source).filter(set => ids.includes(set.id));
-    if (targets.length !== ids.length) throw new Error('Séries alteradas');
+    if (targets.length !== ids.length) throw new WorkoutRuleError('Séries alteradas');
     for (const set of [source, ...targets]) {
       await db.runAsync('UPDATE session_set SET grams = ? WHERE id = ?', grams, set.id);
     }
@@ -1144,7 +1193,7 @@ export function applyLoad(id: number, sourceId: number, grams: number, ids: numb
 
 export async function saveSet(id: number, setId: number, input: SetInput, complete: boolean, step = 0) {
   let personalRecord = false;
-  const next = await changeSession(id, async (db, session) => {
+  async function apply(db: SQLiteDatabase, session: Session) {
     const target = session.sets.find((set) => set.id === setId);
     if (!target || !isSetPending(target) || session.exercises.some(e => e.position === target.exercise && e.skipped)) return;
     const circuit = circuitFor(session.circuits, target.exercise);
@@ -1192,8 +1241,11 @@ export async function saveSet(id: number, setId: number, input: SetInput, comple
     const pending = session.sets.some((set) => set.id !== setId && isSetPending(set));
     const startRest = step === target.drops.length && seconds > 0 && (target.restPauseSeconds !== null || pending);
     await writeRest(db, id, startRest ? { source: setId, endsAt: now + seconds * 1000 } : null);
+  }
+  return editActiveSession(id, async (db, session) => {
+    await apply(db, session);
+    return { session: (await readSession(db, id))!, personalRecord };
   });
-  return { session: next, personalRecord };
 }
 
 export function stopMethodSet(id: number, setId: number) {
@@ -1256,9 +1308,9 @@ export function removeSet(id: number, setId: number) {
   return editActiveSession(id, async (db, active) => {
     const set = active.sets.find(item => item.id === setId);
     if (!set || !isSetPending(set) || !canEditSets(active, set.exercise))
-      throw new Error('Série indisponível');
+      throw new WorkoutRuleError('Série indisponível');
     const rows = active.sets.filter(item => item.exercise === set.exercise);
-    if (rows.length <= 1) throw new Error('Mantenha pelo menos uma série');
+    if (rows.length <= 1) throw new WorkoutRuleError('Mantenha pelo menos uma série');
     const exercise = active.exercises.find(item => item.position === set.exercise)!;
     await db.runAsync('DELETE FROM session_set WHERE id = ?', setId);
     await shiftSets(db, rows.filter(item => item.number > set.number), -1);
@@ -1306,7 +1358,7 @@ type FinishMode = 'complete' | 'partial' | 'discard';
 export function finishWorkout(id: number, mode: FinishMode) {
   return access(async (db) => {
     const session = await readSession(db);
-    if (session?.id !== id) throw new Error('Sessão indisponível');
+    if (session?.id !== id) throw new WorkoutRuleError('Sessão indisponível');
     const registered = session.sets.filter((set) => set.completedAt !== null).length;
     if (!registered && mode === 'discard') {
       await db.runAsync('DELETE FROM session WHERE id = ?', id);
@@ -1314,13 +1366,13 @@ export function finishWorkout(id: number, mode: FinishMode) {
     }
     const skipped = session.exercises.some(item => item.skipped);
     if ((!registered && !skipped) || mode === 'discard' || (session.sets.some(isSetPending) && mode !== 'partial')) {
-      throw new Error('Finalização sem confirmação');
+      throw new WorkoutRuleError('Finalização sem confirmação');
     }
     const endedAt = Math.max(Date.now(), session.startedAt);
     await db.runAsync('UPDATE session SET endedAt = ? WHERE id = ?', endedAt, id);
     await writeRest(db, id, null);
     const report = (await readReports(db, session)).find(entry => entry.id === id);
-    if (!report) throw new Error('Resumo indisponível');
+    if (!report) throw new WorkoutRuleError('Resumo indisponível');
     return { ...report, objectives: await readObjectives(db), last: await lastWorkoutRef(db) };
   }, true);
 }

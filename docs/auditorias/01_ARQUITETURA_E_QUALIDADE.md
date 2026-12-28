@@ -206,3 +206,61 @@ Manter a aplicação Expo e a fila única. A fronteira mais útil é separar a d
 8. [ ] **Aceite transversal** — Em Android e iOS instalados, abrir em modo avião desde a primeira execução, criar objetivo vazio, renomear, usar fichas homônimas em objetivos distintos, arquivar e restaurar com conflito. Fechar durante descanso ativo e pausado, retomar, concluir com um toque e conferir histórico, recordes, sequência e independência da ficha. Repetir após migração com registros legados.
 
 **Critério para avançar.** Uma falha recuperável deve deixar o usuário em uma tela utilizável, com os dados persistidos preservados, sem duplicar operações e sem acrescentar toques ao fluxo normal.
+
+## Acompanhamento A02 · P1 · recuperação de operações
+
+Base 5aedc7f, com B01 e B02. Implementado e testado em Node, com aceite nativo pendente. O diagnóstico original permanece acima.
+
+### Causa e reprodução anterior
+
+O mesmo catch recebia a rejeição da tarefa e a exceção em accept. retry.current guardava o comando completo e impedia perform e goBack, inclusive pelo listener Android. A fila SQLite podia estar livre. Em ensaio por stdin, transpilei run e goBack originais com setters simulados e a fixture SQLite em memória. Após duplicatePlan(1), forcei uma exceção em accept. Voltar não chamou setScreen. Acionar retry.current produziu Teste (cópia) de ID 2 e Teste (cópia 2) de ID 3. Isso confirmou a hipótese da auditoria sem montar React Native.
+
+### Estratégia e fluxos
+
+| Situação | Comportamento |
+|---|---|
+| Inicialização | loadWorkout abre e migra se necessário. Sem estado carregado, oferecer nova abertura. Voltar no Android ocioso fica com o sistema. |
+| Consultas | loadPlanDraft, listHistory, loadStatistics, loadHistoryEntry, lastTraditionalSet e loadPrevious admitem nova leitura e cancelamento. Voltar invalida a resposta pendente. As consultas locais da biblioteca e de PlanReview mantêm proteção de desmontagem. |
+| Validação e regra de negócio | Validação de campo permanece no formulário. WorkoutRuleError identifica mensagens de domínio controladas. CadenceError mantém o aviso específico de B02. Falhas técnicas usam mensagens genéricas. |
+| Rejeição antes da gravação ou rollback | Encerrar a espera, manter entradas e permitir ação explícita. Não guardar uma função de repetição da escrita. Preservar o tratamento local da revisão quando a escrita é rejeitada. |
+| Resultado incerto | Conferir na fila se a conexão ainda está em transação. Reverter uma transação pendente antes de consultar o recibo temporário. Se a consulta falhar, verificar novamente antes de executar outro trabalho. Recarregar dados repete a verificação. |
+| Gravação confirmada | O resultado já contém os IDs da transação. startWorkout publica a sessão antes de consultar referências por ID. Uma falha nessa consulta conserva Retomar treino. |
+| Falha em accept após escrita | Recarregar biblioteca, atividade, estado da sessão e bloqueios com loadWorkout. Na mesma sessão ativa, reler referências por ID e abrir a lista sem desmontar o treino. Nos demais casos, voltar ao início. Uma finalização recuperada pode exigir consultar o histórico para ver o resultado. |
+| Recuperação persistente | Confirmar a saída quando há risco de perder texto. Após sair de uma verificação ou recarga inconclusiva, restringir alterações até recarregar. Histórico e Evolução podem ser consultados se a fila estiver disponível. Um rascunho que rejeita a leitura permite cancelar sem regravar o conteúdo. |
+
+As escritas incluem objetivos, criação, edição, descarte de rascunho, duplicação, movimentação, atribuição, arquivamento, restauração e exclusão de fichas. No treino incluem início, conclusão e reabertura, etapas, cargas, inclusão, remoção e restauração de séries, exercícios extras, troca, ordem, pulos, observação, descanso, finalização e descarte. A revisão consome a referência na sua própria transação. Edições imediatas e rascunhos usam a mesma fila com indicadores locais. Preferências no AsyncStorage são atribuições separadas e não entram no recibo SQLite.
+
+### Implementação e arquivos
+
+- src/operations.ts controla exclusão de toques, geração, cancelamento e separação entre tarefa e aplicação do resultado. Somente leituras, abertura e recarga podem fornecer retry.
+- App.tsx integra as ações, o retorno físico, a recarga e as confirmações. Conserva os painéis de nota, extra, descanso e ordem até receber o resultado. A digitação usa identidade da entrada para ignorar retornos antigos.
+- src/storage.ts mantém o esquema persistente v21. Cada comando transacional grava um número exclusivo da fila em uma única linha TEMP na mesma transação. O token anterior permanece se houver rollback. A fila confere o token antes de liberar a próxima operação em caso de erro na confirmação. O recibo permite distinguir duas duplicações legítimas da mesma origem. Sua validade termina com a conexão. Após reiniciar, a fonte de verdade é a base persistida, sem reenvio de comandos. O resultado completo de saveSet é produzido dentro da transação.
+- src/PlanReview.tsx encaminha a incerteza para verificação antes de oferecer outra atualização. tests/skip.cjs simula erros antes e depois do commit e indisponibilidade da verificação. AGENTS.md e ANILHO_ESPECIFICACAO.md §4.9 registram o contrato.
+
+### Verificações
+
+Node 22.21.0, adaptador node:sqlite experimental, dados sintéticos em :memory:. Nenhuma dependência adicionada.
+
+| Comando | Resultado |
+|---|---|
+| npm run typecheck | Sem diagnósticos |
+| node --test --test-name-pattern=A02 tests/skip.cjs | 9/9 |
+| node --test --test-name-pattern=B01 tests/skip.cjs | 9/9 |
+| node --test --test-name-pattern=B02 tests/skip.cjs | 8/8 |
+| node --test tests/skip.cjs | 54/54, zero falhas, pulos e cancelamentos |
+| npx expo export --platform all --output-dir .expo-export | Saída 0, bundles Hermes Android e iOS |
+
+Os nove casos exercitam leitura permanente e transitória, cancelamento, retorno obsoleto, toque concorrente, falha em accept e na recarga, verificação adiada, rejeição no commit, preservação de entrada no controlador, continuidade da fila, criação e cópia única, arquivo e restauração, retomada, alterações da sessão, série com descanso, finalização única e revisão. A simulação da entrada não monta campos nativos. O ensaio posterior de duplicação resulta em apenas dois IDs, original e cópia.
+
+### Riscos e roteiro de aceite em aparelho
+
+Usar build instalado de teste, dados descartáveis, Android e iOS em modo avião. Injetar falhas somente na cópia de teste. Comparar IDs, contagens e prazos antes e depois de reabrir o processo.
+
+1. Fazer a primeira chamada de loadWorkout rejeitar. Conferir ausência de comandos sobre base vazia e tentar novamente. Inserir conteúdo truncado em plan_draft de uma ficha sintética. Tentar abrir duas vezes, cancelar, usar Voltar físico e abrir outra ficha. Conferir o texto bruto intacto.
+2. Atrasar loadHistoryEntry, voltar antes da resposta, abrir Evolução e liberar a leitura. A tela nova deve permanecer. Repetir com falha transitória e Tentar novamente. Conferir cancelamento pelo Android, alertas com TalkBack e VoiceOver e teclado em tela pequena.
+3. Lançar erro no início de accept após duplicatePlan. Falhar também a primeira recarga. Tocar duas vezes, recarregar e conferir exatamente uma cópia. Repetir simulando resposta perdida após COMMIT e indisponibilidade do recibo. Sair com confirmação e verificar que só consultas são possíveis até recarregar.
+4. Fazer loadPrevious falhar após iniciar. Cancelar, retomar e conferir uma única ativa. Digitar 12,5 kg e 7 repetições, induzir rollback ao inserir rest, conferir os campos, retirar falha e concluir com toque duplo. Repetir com falha após commit. Conferir uma conclusão e o mesmo prazo após reinício, inclusive com descanso pausado.
+5. Induzir rejeições ao salvar objetivo, ficha com orientação, rascunho, nota multilinha, exercício extra, ordem e descanso. Conferir texto e seleção, cancelar a saída e salvar. Remover e desfazer série, substituir e conferir cargas e referências. Não oferecer nova execução automática.
+6. Falhar a atualização da tela após finalizar. Conferir histórico único e ausência de ativa. Em outro treino, editar metas da revisão, abrir detalhes e voltar, induzir falha ao atualizar a ficha e conferir aplicação única e histórico intacto. Repetir com rascunho conflitante e cadência inválida conforme B02.
+
+Permanecem sem comprovação a ponte Expo, WAL em disco, erro real de E/S, morte do processo, latência da escrita TEMP adicional por comando e interação dos modais com o retorno físico. Uma promessa que nunca termina ainda pode reter a fila. A recuperação cobre exceções na aplicação do resultado, sem capturar falhas posteriores de renderização React. A03 deve validar estruturas de rascunhos, referências e legado, inclusive JSON válido com arrays ou campos ausentes, preservar originais e distinguir ausência de incompatibilidade. Sem reparo automático nesta etapa.

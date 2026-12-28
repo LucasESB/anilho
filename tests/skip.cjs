@@ -12,8 +12,9 @@ function downgrade20(db) {
   db.exec('DROP TABLE plan_baseline; PRAGMA user_version=20');
 }
 
-function storage(db, { prototypeData = null, stopAt } = {}) {
+function storage(db, { prototypeData = null, stopAt, beforeCommit, afterCommit, beforeCheck } = {}) {
   const adapter = {
+    isInTransactionAsync: () => { beforeCheck?.(); return db.isTransaction; },
     execAsync: sql => db.exec(sql),
     runAsync(sql, ...args) {
       const { changes, lastInsertRowid } = db.prepare(sql).run(...args);
@@ -25,8 +26,9 @@ function storage(db, { prototypeData = null, stopAt } = {}) {
       if (stopAt && db.prepare('PRAGMA user_version').get().user_version === stopAt)
         throw new Error('fixture ready');
       db.exec('BEGIN');
-      try { await task(); db.exec('COMMIT'); }
+      try { await task(); beforeCommit?.(); db.exec('COMMIT'); }
       catch (error) { db.exec('ROLLBACK'); throw error; }
+      afterCommit?.();
     },
     closeAsync: () => {},
   };
@@ -764,4 +766,192 @@ test('B02 revisão não propaga cadência inválida da referência ou da ficha a
   const stale = snapshotB02(db);
   assert.equal(await api.updateFromWorkout(s.id,selection),null);
   assert.deepEqual(snapshotB02(db),stale);
+});
+
+const { Operations } = require('../src/operations.ts');
+
+function controller(refresh = () => {}) {
+  const ops = new Operations();
+  const failures = [];
+  const run = (kind, task, accept = () => {}) =>
+    ops.run(kind, task, accept, () => {}, failure => failures.push(failure), refresh);
+  return { ops, failures, run };
+}
+
+test('A02 leitura permanente permite cancelar e abrir outra ficha sem alterar o rascunho', async t => {
+  const { db, api } = await fixture(t);
+  db.exec("INSERT INTO plan_draft VALUES ('plan:1','{')");
+  const { failures, run, ops } = controller();
+  let calls = 0;
+  await run('read', () => { calls++; return api.loadPlanDraft('plan:1'); });
+  failures[0].retry();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(failures.length, 2);
+  failures[1].cancel();
+  failures[1].retry();
+  assert.equal(ops.busy, false);
+  assert.equal(calls, 2);
+  let loaded;
+  await run('read', () => api.loadPlanDraft('plan:2'), value => { loaded = [value]; });
+  assert.ok(loaded);
+  assert.equal(db.prepare('SELECT content FROM plan_draft').get().content, '{');
+});
+
+test('A02 falha transitória, nova tentativa e resposta obsoleta', async () => {
+  const { failures, run, ops } = controller();
+  const results = [];
+  let attempts = 0;
+  await run('read', async () => {
+    if (!attempts++) throw Error();
+    return 1;
+  }, value => results.push(value));
+  failures[0].retry();
+  await new Promise(resolve => setImmediate(resolve));
+  let release;
+  const pending = run('read', () => new Promise(resolve => { release = resolve; }), v => results.push(v));
+  assert.equal(ops.cancelRead(), true);
+  await run('read', async () => 3, v => results.push(v));
+  release(2);
+  await pending;
+  failures[0].retry();
+  assert.deepEqual(results, [1, 3]);
+  assert.equal(attempts, 2);
+});
+
+test('A02 dois toques, duplicação confirmada, falha de interface e de recarga', async t => {
+  const { api } = await fixture(t);
+  let copies = 0, reloads = 0, library, recovery;
+  const { failures, run, ops } = controller(() => {
+    recovery = run('refresh', async () => {
+      if (!reloads++) throw Error();
+      return api.loadWorkout();
+    }, data => { library = data; });
+  });
+  const copy = () => run('write', () => { copies++; return api.duplicatePlan(1); }, () => { throw Error(); });
+  const first = copy();
+  assert.equal(ops.cancelRead(), false);
+  await copy();
+  await first;
+  await recovery;
+  assert.equal(failures[0].kind, 'refresh');
+  failures[0].retry();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(copies, 1);
+  assert.deepEqual(library.plans.map(p => p.id).sort(), [1, 2]);
+});
+
+test('A02 confirmação perdida, verificação indisponível e leitura do recibo na fila', async t => {
+  const { db } = await fixture(t);
+  let offline = true, commits = 0;
+  const api = storage(db, {
+    afterCommit() { commits++; throw Error('lost reply'); },
+    beforeCheck() { if (offline) throw Error('busy'); },
+  });
+  let failure;
+  await assert.rejects(api.duplicatePlan(1), e => { failure = e; return e instanceof api.UnconfirmedWrite; });
+  await assert.rejects(failure.verify(), api.UnconfirmedWrite);
+  await assert.rejects(api.duplicatePlan(1));
+  offline = false;
+  const { copy } = await failure.verify();
+  assert.equal(copy.id, 2);
+  assert.equal((await api.loadWorkout()).plans.length, 2);
+  assert.equal(commits, 1);
+  assert.equal((await api.startWorkout(1)).id, 1);
+  assert.equal((await api.startWorkout(2)).id, 1);
+  assert.equal(db.prepare('SELECT count(*) n FROM session').get().n, 1);
+});
+
+test('A02 rollback preserva entrada, prazo e fila, sem repetição automática', async t => {
+  const { db, api } = await fixture(t);
+  const { id, sets } = await api.startWorkout(1);
+  const input = { kg: '12,5', reps: '7' };
+  const { run, failures } = controller();
+  db.exec("CREATE TRIGGER fail BEFORE INSERT ON rest BEGIN SELECT RAISE(ABORT,'fail'); END");
+  const save = () => api.saveSet(id, sets[0].id, input, true);
+  let form = input;
+  await run('write', save, () => { form = null; });
+  assert.equal(failures[0].retry, undefined);
+  assert.deepEqual(form, { kg: '12,5', reps: '7' });
+  assert.equal((await api.loadWorkout()).session.sets[0].completedAt, null);
+  db.exec('DROP TRIGGER fail');
+  const { session } = await save();
+  assert.equal(session.sets[0].grams, 12500);
+  assert.equal(session.sets[0].reps, 7);
+  await assert.rejects(api.archivePlan(1), api.WorkoutRuleError);
+  assert.deepEqual((await api.loadWorkout()).session.rest, session.rest);
+});
+
+test('A02 série e finalização com falha após commit recuperam uma única execução', async t => {
+  const { db, api } = await fixture(t);
+  const { id, sets } = await api.startWorkout(1);
+  let writes = 0, reload;
+  const uncertain = storage(db, { afterCommit() { writes++; throw Error('lost reply'); } });
+  const { run, failures } = controller(() => { reload = api.loadWorkout(); });
+  const broken = () => { throw Error('interface'); };
+  await run('write', () => uncertain.saveSet(id, sets[0].id, { kg: '0', reps: '9' }, true), broken);
+  const { session } = await reload;
+  assert.equal(session.sets[0].grams, 0);
+  assert.equal(session.sets[0].reps, 9);
+  assert.equal(session.rest.source, sets[0].id);
+  assert.deepEqual((await api.loadWorkout()).session.rest, session.rest);
+  await run('write', () => uncertain.finishWorkout(id, 'partial'), broken);
+  assert.equal((await reload).session, null);
+  assert.deepEqual((await api.listHistory()).map(e => [e.id, e.registered]), [[id, 1]]);
+  assert.equal(writes, 2);
+  assert.deepEqual(failures, []);
+});
+
+test('A02 rejeição no commit distingue rollback da confirmação anterior', async t => {
+  const { db } = await fixture(t);
+  let reject = false;
+  const api = storage(db, { beforeCommit() { if (reject) throw Error('rollback'); } });
+  const { id, sets } = await api.startWorkout(1);
+  reject = true;
+  await assert.rejects(api.addSet(id, 0, sets[1].id), /rollback/);
+  assert.deepEqual((await api.loadWorkout()).session.sets, sets);
+  reject = false;
+  assert.equal((await api.addSet(id, 0, sets[1].id)).sets.length, 4);
+});
+
+test('A02 falha de confirmação em ficha, edição de sessão e revisão não repete comandos', async t => {
+  const { db } = await fixture(t);
+  const api = storage(db, { afterCommit() { throw Error('lost reply'); } });
+  const draft = { name: 'Nova', objective: '', blocks: [{ kind: 'exercise', exercise: {
+    name: 'A', libraryId: 1, guidance: 'Banco', count: '1', sets: [{kg:'', reps:'8'}], rest: '60', drops: [],
+  } }] };
+  await api.savePlanDraft('new:unassigned', { draft });
+  await api.savePlan(undefined, draft, 'new:unassigned');
+  assert.equal((await api.loadWorkout()).plans.length, 2);
+  await api.archivePlan(2);
+  await api.restorePlan(2);
+  const { id, sets } = await api.startWorkout(1);
+  const added = await api.addSet(id, 0, sets[1].id);
+  assert.equal(added.sets.length, 4);
+  const removed = await api.removeSet(id, sets[0].id);
+  assert.equal(removed.session.sets.length, 3);
+  await api.replaceExercise(id, 0, 2);
+  const noted = await api.saveExerciseNote(id, 'a', 2, 'Banco 2');
+  assert.equal(noted.exercises[0].note, 'Banco 2');
+  const {session} = await api.addExercise(id, 1, {count:'1',kg:'0',reps:'9',rest:'40'});
+  assert.equal(session.exercises.length, 3);
+  await api.saveSet(id, sets[1].id, {kg:'22',reps:'10'}, true);
+  await api.finishWorkout(id, 'partial');
+  const {diff} = await api.reviewPlan(id);
+  const selection = { keys: diff.changes.map(c => c.key), goals: {} };
+  const result = await api.updateFromWorkout(id, selection);
+  assert.equal(result.plans.find(p => p.id === 1).exercises.length, 3);
+  assert.equal(await api.reviewPlan(id), null);
+  assert.equal((await api.listHistory()).length, 1);
+});
+
+test('A02 iniciar e cancelar a leitura posterior mantém a sessão disponível', async t => {
+  const { api } = await fixture(t);
+  const { run, failures } = controller();
+  let active;
+  await run('write', () => api.startWorkout(1), session => { active = session; });
+  await run('read', async () => { throw Error(); });
+  failures[0].cancel();
+  assert.equal((await api.loadWorkout()).session.id, active.id);
+  const previous = await api.loadPrevious(active.id);
+  assert.ok(previous instanceof Map);
 });

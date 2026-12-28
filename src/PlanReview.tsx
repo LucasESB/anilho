@@ -3,7 +3,7 @@ import { StyleSheet, View } from 'react-native';
 import { Button, Copy, Field, Heading, Touch } from './ui';
 import { colors, fonts } from './theme';
 import { previewPlan, type Selection } from './planChanges';
-import { CadenceError, reviewPlan, updateFromWorkout } from './storage';
+import { UnconfirmedWrite, CadenceError, reviewPlan, updateFromWorkout } from './storage';
 import type { PlanBlockDraft } from './workout';
 
 function describe(block: PlanBlockDraft) {
@@ -93,7 +93,7 @@ export function PlanReview({ id, busy, dismiss, saved, perform, selection: edite
     {saveFailed && <Copy accessibilityRole="alert" style={{ color: colors.error }}>O treino está salvo. Não foi possível atualizar a ficha. Tente novamente ou mantenha a original.</Copy>}
     <Button primary label="Atualizar ficha" disabled={busy || !!preview.error || !preview.effective}
       onPress={() => perform(() => updateFromWorkout(id, selection).catch(error => {
-        if (error instanceof CadenceError) throw error;
+        if (error instanceof CadenceError || error instanceof UnconfirmedWrite) throw error;
         return undefined;
       }), data => {
         if (data === undefined) return setSaveFailed(true);
