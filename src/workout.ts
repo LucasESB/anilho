@@ -32,6 +32,22 @@ export const TEMPO_PHASES = [
 ] as const;
 export type Tempo<T = number> = Record<(typeof TEMPO_PHASES)[number][0], T>;
 
+function validSeconds(phase: keyof Tempo, seconds: unknown) {
+  const minimum = phase === 'bottomPause' || phase === 'topPause' ? 0 : 1;
+  return typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= minimum && seconds <= 999999999;
+}
+
+export function isTempo(value: unknown): value is Tempo {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return TEMPO_PHASES.every(([phase]) => validSeconds(phase, Reflect.get(value, phase)));
+}
+
+// Drafts keep unfinished text until the user confirms the plan.
+export function isTempoDraft(value: unknown): value is Tempo<string> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && TEMPO_PHASES.every(([phase]) => typeof Reflect.get(value, phase) === 'string');
+}
+
 export function formatTempo(tempo: Tempo) {
   return TEMPO_PHASES.map(([phase, label]) => `${label} ${tempo[phase]} s`).join(' · ');
 }
@@ -161,11 +177,14 @@ export function planValidationIssue(draft: PlanDraft): { field: string; message:
     if (Number(!!exercise.drops.length) + Number(!!exercise.restPause) + Number(!!exercise.tempo) > 1) {
       return { field: `${index}.method`, message: `${label}: escolha um método para a última série.` };
     }
+    if (exercise.tempo != null && !isTempoDraft(exercise.tempo)) {
+      return { field: `${index}.method`, message: 'Confira as quatro fases da cadência.' };
+    }
     if (exercise.tempo) {
       for (const [phase, name] of TEMPO_PHASES) {
         const seconds = exercise.tempo[phase].trim();
         const pause = phase === 'bottomPause' || phase === 'topPause';
-        if (!/^\d{1,9}$/.test(seconds) || (!pause && Number(seconds) === 0)) {
+        if (!/^\d{1,9}$/.test(seconds) || !validSeconds(phase, Number(seconds))) {
           return { field: `${index}.tempo.${phase}`,
             message: `${label}: informe ${name.toLowerCase()} em segundos inteiros${pause ? ', com 0 para pular a pausa' : ' acima de zero'}.` };
         }

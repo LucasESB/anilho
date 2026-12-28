@@ -179,7 +179,7 @@ for (const method of ['drop set', 'rest-pause', 'super slow']) {
     if (method !== 'super slow') db.exec('DELETE FROM plan_set WHERE number=2');
     if (method === 'rest-pause') db.exec('UPDATE plan_exercise SET restPauseSeconds=20, restPauseBlocks=1 WHERE position=0');
     if (method === 'drop set') db.exec('INSERT INTO plan_drop VALUES (1,0,1,500,8)');
-    if (method === 'super slow') db.exec("UPDATE plan_exercise SET tempo='[4,0,4,0]' WHERE position=0");
+    if (method === 'super slow') db.prepare("UPDATE plan_exercise SET tempo=? WHERE position=0").run(slowJSON);
     const { id, sets } = await api.startWorkout(1);
     const { session } = await api.saveSet(id, sets[0].id, { kg: '1', reps: '8' }, true);
     const moved = await api.reorderExercises(id, ['b', 'a']);
@@ -618,4 +618,150 @@ test('extras repetidos continuam identificáveis após desmarcar um e reabrir o 
   const rows = result.plans[0].exercises;
   assert.deepEqual(rows.slice(1).map(e => e.id), ['a','b']);
   assert.equal(rows[0].sets[0].grams, 2000);
+});
+
+const slow = { descent: 4, bottomPause: 0, ascent: 3, topPause: 0 };
+const slowJSON = JSON.stringify(slow);
+const replacement = { name: 'Outra', objective: '', blocks: [{ kind: 'exercise', exercise: {
+  libraryId: 1, name: 'A', count: '1', rest: '60', sets: [{ kg: '', reps: '8' }], drops: [],
+} }] };
+function snapshotB02(db) {
+  return ['plan','plan_exercise','plan_set','plan_draft','plan_baseline','session','session_exercise','session_set','rest']
+    .map(table => db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
+}
+
+for (const archived of [false, true]) test('B02 ficha ' + (archived ? 'arquivada' : 'ativa'), async t => {
+  const { api, db } = await fixture(t);
+  await api.duplicatePlan(1);
+  await api.duplicatePlan(1);
+  await api.archivePlan(3);
+  if (archived) await api.archivePlan(1);
+  db.exec("UPDATE plan_exercise SET tempo='{' WHERE planId=1 AND position=0");
+  const before = snapshotB02(db);
+  for (const app of [api, storage(db)]) {
+    const data = await app.loadWorkout();
+    assert.deepEqual(data.plans.map(p => p.id), [2,3]);
+    assert.match(data.blockedPlans[0], /Teste.*A/);
+    await assert.rejects(app.duplicatePlan(1), /cadência/);
+    await assert.rejects(app.deletePlan(1), /cadência/);
+    if (!archived) {
+      await assert.rejects(app.savePlan(1, replacement), /cadência/);
+      await assert.rejects(app.startWorkout(1), /cadência/);
+    }
+    assert.deepEqual(snapshotB02(db), before);
+  }
+  const valid = await api.startWorkout(2);
+  assert.deepEqual((await storage(db).loadWorkout()).session, valid);
+});
+
+for (const ended of [false,true]) test('B02 sessão ' + (ended ? 'finalizada' : 'ativa'), async t => {
+  const { api, db } = await fixture(t);
+  db.exec("UPDATE plan_exercise SET guidance='Guia'");
+  const finish = async () => {
+    const s = await api.startWorkout(1);
+    await api.saveSet(s.id,s.sets[0].id,{kg:'5',reps:'7'},true);
+    await api.finishWorkout(s.id,'partial');
+    return s.id;
+  };
+  const good = await finish();
+  const s = await api.startWorkout(1);
+  await api.saveExerciseNote(s.id,'a',1,'Nota');
+  await api.saveSet(s.id,s.sets[0].id,{kg:'6',reps:'9'},true);
+  if (ended) await api.finishWorkout(s.id,'partial');
+  db.prepare("UPDATE session_set SET tempo='{' WHERE id=?").run(s.sets[1].id);
+  const before = snapshotB02(db);
+  for (const app of [api,storage(db)]) {
+    const data = await app.loadWorkout();
+    assert.equal(data.session,null);
+    if (ended) {
+      await assert.rejects(app.loadHistoryEntry(s.id), /cadência.*A.*série 2/);
+      await assert.rejects(app.updateFromWorkout(s.id,{}), /cadência/);
+    } else {
+      assert.match(data.blockedSession,/Teste.*A.*série 2/);
+      await assert.rejects(app.startWorkout(1), /cadência/);
+      await assert.rejects(app.finishWorkout(s.id,'partial'), /cadência/);
+    }
+    assert.equal((await app.listHistory()).length,ended ? 2 : 1);
+    assert.equal((await app.loadHistoryEntry(good)).id,good);
+    assert.deepEqual(snapshotB02(db),before);
+  }
+});
+
+test('B02 fases, limites e várias fichas simultâneas', async t => {
+  const { api, db } = await fixture(t);
+  const bad = ['', 'null','[]','{}','[4,0,4,0]','false','4', ...[
+    {ascent:undefined},{topPause:null},{bottomPause:-1},{descent:0},{ascent:1.5},
+    {topPause:1000000000},{descent:'4'},{ascent:true},
+  ].map(change => JSON.stringify({...slow,...change})), slowJSON.replace('4','1e999')];
+  for (let i=0;i<bad.length;i++) await api.duplicatePlan(1);
+  bad.forEach((value,i) => db.prepare('UPDATE plan_exercise SET tempo=? WHERE planId=? AND position=0').run(value,i+2));
+  db.prepare('UPDATE plan_exercise SET tempo=? WHERE planId=1 AND position=0').run(slowJSON);
+  const before = snapshotB02(db);
+  const data = await api.loadWorkout();
+  assert.equal(data.blockedPlans.length,bad.length);
+  assert.equal(data.plans.length,1);
+  assert.deepEqual(data.plans[0].exercises[0].tempo,slow);
+  assert.equal(data.plans[0].exercises[1].tempo,null);
+  assert.deepEqual(snapshotB02(db),before);
+  const s = await api.startWorkout(1);
+  assert.deepEqual(s.sets.map(row=>row.tempo),[null,slow,null]);
+  db.prepare('UPDATE session_set SET tempo=? WHERE id=?').run(slowJSON,s.sets[0].id);
+  assert.ok((await api.loadWorkout()).blockedSession);
+});
+
+test('B02 bloqueia cadência combinada com outro método na ficha e na sessão', async t => {
+  const { api, db } = await fixture(t);
+  const s = await api.startWorkout(1);
+  db.prepare('UPDATE plan_exercise SET tempo=? WHERE position=0').run(slowJSON);
+  db.prepare('UPDATE session_set SET tempo=? WHERE id=?').run(slowJSON,s.sets[1].id);
+  for (const sql of [
+    'INSERT INTO plan_drop VALUES (1,0,1,500,8); INSERT INTO session_drop VALUES (2,1,500,8,500,8,NULL)',
+    'UPDATE plan_exercise SET restPauseSeconds=15, restPauseBlocks=1 WHERE position=0; UPDATE session_set SET restPauseSeconds=15 WHERE id=2',
+    'INSERT INTO plan_circuit VALUES (1,0,2,2,30); INSERT INTO session_circuit VALUES (1,0,2,2,30)',
+  ]) {
+    db.exec('SAVEPOINT scenario; ' + sql);
+    const before = snapshotB02(db);
+    const data = await api.loadWorkout();
+    assert.equal(data.blockedPlans.length,1);
+    assert.ok(data.blockedSession);
+    assert.equal(data.blockedPlanId,1);
+    assert.deepEqual(snapshotB02(db),before);
+    db.exec('ROLLBACK TO scenario; RELEASE scenario');
+  }
+});
+
+test('B02 preserva rascunho incompleto e recusa objeto incompatível', async t => {
+  const { api, db } = await fixture(t);
+  const draft = structuredClone(replacement);
+  draft.blocks[0].exercise.tempo = { descent: '', bottomPause: '0', ascent: '2', topPause: '0' };
+  await api.savePlanDraft('plan:1',{draft});
+  assert.deepEqual(await api.loadPlanDraft('plan:1'),draft);
+  await assert.rejects(api.savePlan(1,draft),/segundos/);
+  draft.blocks[0].exercise.tempo = [];
+  db.prepare('UPDATE plan_draft SET content=?').run(JSON.stringify({draft}));
+  const before = snapshotB02(db);
+  await assert.rejects(api.loadPlanDraft('plan:1'),/cadência/);
+  await assert.rejects(api.assignPlan(1,null),/cadência/);
+  await assert.rejects(api.savePlan(1,draft),/cadência/);
+  assert.deepEqual(snapshotB02(db),before);
+});
+
+test('B02 revisão não propaga cadência inválida da referência ou da ficha atual', async t => {
+  const { api, db } = await fixture(t);
+  const s = await api.startWorkout(1);
+  await api.removeSet(s.id,s.sets[0].id);
+  await api.saveSet(s.id,s.sets[1].id,{kg:'2',reps:'5'},true);
+  await api.finishWorkout(s.id,'partial');
+  const { diff } = await api.reviewPlan(s.id);
+  const selection = {keys:diff.changes.map(c=>c.key),goals:{}};
+  const original = db.prepare('SELECT snapshot FROM plan_baseline').get().snapshot;
+  db.exec("UPDATE plan_baseline SET snapshot=json_set(snapshot,'$.plan.exercises[0].tempo',json('[]'))");
+  const before = snapshotB02(db);
+  await assert.rejects(api.updateFromWorkout(s.id,selection),/cadência/);
+  assert.deepEqual(snapshotB02(db),before);
+  db.prepare('UPDATE plan_baseline SET snapshot=?').run(original);
+  db.exec("UPDATE plan_exercise SET tempo='null' WHERE position=0");
+  const stale = snapshotB02(db);
+  assert.equal(await api.updateFromWorkout(s.id,selection),null);
+  assert.deepEqual(snapshotB02(db),stale);
 });

@@ -3,7 +3,7 @@ import { StyleSheet, View } from 'react-native';
 import { Button, Copy, Field, Heading, Touch } from './ui';
 import { colors, fonts } from './theme';
 import { previewPlan, type Selection } from './planChanges';
-import { reviewPlan, updateFromWorkout } from './storage';
+import { CadenceError, reviewPlan, updateFromWorkout } from './storage';
 import type { PlanBlockDraft } from './workout';
 
 function describe(block: PlanBlockDraft) {
@@ -22,6 +22,7 @@ type Props = {
 
 export function PlanReview({ id, busy, dismiss, saved, perform, selection: edited, select }: Props) {
   const [review, setReview] = useState<Awaited<ReturnType<typeof reviewPlan>>>();
+  const [cadenceError, setCadenceError] = useState<string>();
   const [saveFailed, setSaveFailed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [attempt, retry] = useState(0);
@@ -30,9 +31,14 @@ export function PlanReview({ id, busy, dismiss, saved, perform, selection: edite
     reviewPlan(id).then(result => {
       if (!live) return;
       setReview(result);
-    }).catch(() => { if (live) setFailed(true); });
+    }).catch(error => {
+      if (!live) return;
+      if (error instanceof CadenceError) setCadenceError(error.message);
+      else setFailed(true);
+    });
     return () => { live = false; };
   }, [id, attempt]);
+  if (cadenceError) return <Copy accessibilityRole="alert">{cadenceError} A ficha não foi atualizada.</Copy>;
   if (failed) return <Button variant="outline" label="Tentar comparar a ficha novamente"
     onPress={() => { setFailed(false); retry(attempt + 1); }} />;
   if (!review) return null;
@@ -86,7 +92,10 @@ export function PlanReview({ id, busy, dismiss, saved, perform, selection: edite
     {preview.error && <Copy accessibilityRole="alert" style={{ color: colors.error }}>{preview.error}</Copy>}
     {saveFailed && <Copy accessibilityRole="alert" style={{ color: colors.error }}>O treino está salvo. Não foi possível atualizar a ficha. Tente novamente ou mantenha a original.</Copy>}
     <Button primary label="Atualizar ficha" disabled={busy || !!preview.error || !preview.effective}
-      onPress={() => perform(() => updateFromWorkout(id, selection).catch(() => undefined), data => {
+      onPress={() => perform(() => updateFromWorkout(id, selection).catch(error => {
+        if (error instanceof CadenceError) throw error;
+        return undefined;
+      }), data => {
         if (data === undefined) return setSaveFailed(true);
         if (data) saved(data);
         else {

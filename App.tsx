@@ -49,7 +49,7 @@ import { FrequencyCalendar, PeriodOverview, RecordLabel, SessionSummary } from '
 import { dayStart, durationText, historyGroup, volumeText } from './src/progress';
 import { ExerciseHistoryChart } from './src/ExerciseHistoryChart';
 import { RestTimer, useRestRemaining } from './src/RestTimer';
-import { addExercise, lastTraditionalSet, removeExtra, updateExtraRest } from './src/storage';
+import { CadenceError, addExercise, lastTraditionalSet, removeExtra, updateExtraRest } from './src/storage';
 import { canRemoveExtra, validateExtra, type ExtraInput } from './src/workout';
 import { colors, fonts, motion, radius, size, space, type } from './src/theme';
 import { saveExerciseNote, reorderExercises, setExerciseSkipped, removeSet, replaceExercise, type WorkoutReport, applyLoad, addSet, changeRest, classifyLibraryExercise, createLibraryExercise, archivePlan, restorePlan, deletePlan, discardPlanDraft, duplicatePlan, finishWorkout, listExerciseHistory, listHistory, listLibraryExercises, loadHistoryEntry, loadPlanDraft, loadPrevious, loadStatistics,
@@ -108,6 +108,9 @@ type LastWorkout = { planId: number; objectiveId: number | null } | null;
 function WorkoutApp() {
   const { width } = useWindowDimensions();
   const [screen, setScreen] = useState<Screen>('home');
+  const [blockedPlans, setBlockedPlans] = useState<string[]>([]);
+  const [blockedSession, setBlockedSession] = useState<string>();
+  const [blockedPlanId, setBlockedPlanId] = useState<number>();
   const [allPlans, setPlans] = useState<Plan[]>();
   const plans = allPlans?.filter(plan => plan.archivedAt === null);
   const [objectives, setObjectives] = useState<Objective[]>([]);
@@ -138,9 +141,10 @@ function WorkoutApp() {
   const objective = objectives.find((item) => item.id === selectedObjective);
   const draftScope = editing ? `plan:${editing.id}` : `new:${selectedObjective ?? 'unassigned'}`;
 
-  function updateLibrary(data: { plans: Plan[]; objectives: Objective[]; last: LastWorkout }) {
+  function updateLibrary(data: { blockedPlans: string[]; plans: Plan[]; objectives: Objective[]; last: LastWorkout }) {
     setLast(data.last);
     setPlans(data.plans);
+    setBlockedPlans(data.blockedPlans);
     setObjectives(data.objectives);
   }
 
@@ -150,7 +154,11 @@ function WorkoutApp() {
     setBusy(true);
     retry.current = null;
     setFailed(false);
-    void task().then(accept).catch(() => {
+    void task().then(accept).catch(error => {
+      if (error instanceof CadenceError) {
+        Alert.alert('Cadência indisponível', error.message, [{ text: 'Fechar' }]);
+        return;
+      }
       retry.current = () => run(task, accept);
       setFailed(true);
     }).finally(() => {
@@ -167,6 +175,8 @@ function WorkoutApp() {
     run(loadWorkout, (data) => {
       updateLibrary(data);
       setSession(data.session);
+      setBlockedSession(data.blockedSession);
+      setBlockedPlanId(data.blockedPlanId);
       setActivity(data.activity);
     });
   }, []);
@@ -221,8 +231,9 @@ function WorkoutApp() {
   }
 
   function copyPlan(id: number) {
-    perform(() => duplicatePlan(id), ({ plans: updated, copy }) => {
-      setPlans(updated);
+    perform(() => duplicatePlan(id), data => {
+      const { copy } = data;
+      updateLibrary(data);
       selectObjective(copy.objectiveId);
       setEditing(copy);
       setEditorDraft(undefined);
@@ -442,7 +453,7 @@ function WorkoutApp() {
         if (restored.name !== plan.name) Alert.alert('Ficha restaurada', 'Já havia uma ficha com esse nome. A ficha voltou como “' + restored.name + '”.');
       })} />;
   } else if (screen === 'objective') {
-    content = <ObjectivePlans objective={objective} objectives={objectives} activity={activity} busy={busy || failed} plans={plans.filter((plan) => plan.objectiveId === selectedObjective)}
+    content = <ObjectivePlans blockedSession={blockedSession} blockedPlanId={blockedPlanId} objective={objective} objectives={objectives} activity={activity} busy={busy || failed} plans={plans.filter((plan) => plan.objectiveId === selectedObjective)}
       session={session} onBack={goBack} onRename={() => editObjective(objective)} onStart={openWorkout}
       onArchive={id => perform(() => archivePlan(id), updateLibrary)}
       onEdit={openEditor} onDuplicate={copyPlan} onDelete={plan => perform(() => deletePlan(plan.id), updateLibrary)}
@@ -450,7 +461,7 @@ function WorkoutApp() {
       onMove={(objectiveId, planId, direction) => perform(() => movePlanInObjective(objectiveId, planId, direction), updateLibrary)}
       onAssign={(id, destination) => perform(() => assignPlan(id, destination), updateLibrary)} />;
   } else {
-    content = <Home objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
+    content = <Home blockedPlans={blockedPlans} blockedSession={blockedSession} objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
       onArchived={() => setScreen('archive')} onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
       onStart={openWorkout} />;
   }
@@ -651,6 +662,7 @@ function RecentSets({ libraryId, onUse }: { libraryId: number; onUse?: (values: 
 }
 
 type LibraryProps = {
+  blockedSession?: string; blockedPlanId?: number;
   plans: Plan[]; objectives: Objective[]; activity: PlanActivity[]; busy: boolean; session: Session | null;
   onStart: (id: number) => void;
 };
@@ -823,8 +835,8 @@ function ArchivedPlans({ plans, activity, busy, onBack, onRestore, onDuplicate }
   </View>;
 }
 
-function Home({ onArchived, objectives, plans, activity, last, session, busy, onSelect, onCreate, onCreatePlan, onStart }: LibraryProps & {
-  last: LastWorkout;
+function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, activity, last, session, busy, onSelect, onCreate, onCreatePlan, onStart }: LibraryProps & {
+  blockedPlans: string[]; last: LastWorkout;
   onArchived: () => void;
   onSelect: (id: number | null) => void; onCreate: () => void; onCreatePlan: (id?: number) => void;
 }) {
@@ -850,7 +862,15 @@ function Home({ onArchived, objectives, plans, activity, last, session, busy, on
     </View>
     <ScrollView style={styles.flex} contentContainerStyle={styles.libraryBody}>
       <Heading style={styles.hero}>Minhas fichas</Heading>
-      {session ? <View style={[styles.card, styles.featured]}>
+      {blockedPlans.length > 0 && <View style={styles.card}>
+        <Heading style={styles.sectionTitle}>Fichas indisponíveis</Heading>
+        {blockedPlans.map(message => <Copy key={message}>{message}</Copy>)}
+      </View>}
+      {blockedSession ? <View style={[styles.card, styles.featured]}>
+        <Heading>Treino em andamento indisponível</Heading>
+        <Copy>{blockedSession}</Copy>
+        <Copy>O treino continua aberto. Enquanto a cadência estiver inválida, não será possível retomá-lo ou iniciar outro.</Copy>
+      </View> : session ? <View style={[styles.card, styles.featured]}>
         <Copy style={styles.blue}>Treino em andamento</Copy>
         <Heading>{session.name}</Heading>
         <Copy>{session.objective || 'Sem objetivo'}</Copy>
@@ -941,7 +961,7 @@ function Home({ onArchived, objectives, plans, activity, last, session, busy, on
   </View>;
 }
 
-function ObjectivePlans({ objective, objectives, plans, activity, busy, session, onBack, onRename, onStart, onEdit, onDuplicate, onArchive, onDelete, onSequence, onMove, onAssign }: LibraryProps & {
+function ObjectivePlans({ blockedSession, blockedPlanId, objective, objectives, plans, activity, busy, session, onBack, onRename, onStart, onEdit, onDuplicate, onArchive, onDelete, onSequence, onMove, onAssign }: LibraryProps & {
   objective?: Objective; onBack: () => void; onRename: () => void;
   onEdit: (plan?: Plan) => void; onDuplicate: (id: number) => void;
   onArchive: (id: number) => void;
@@ -980,9 +1000,10 @@ function ObjectivePlans({ objective, objectives, plans, activity, busy, session,
         <Copy>{objective.autoSequence
           ? 'Ao finalizar um treino, a sugestão avança na ordem abaixo. Depois da última ficha, volta à primeira.'
           : 'Ative para seguir a ordem das fichas. Com a sequência desligada, o atalho repete a ficha mais recente.'}</Copy>
-        {!!objective.autoSequence && next && !session && <Button primary icon={Play} disabled={busy}
+        {!!objective.autoSequence && next && !session && !blockedSession && <Button primary icon={Play} disabled={busy}
           label={'Iniciar · ' + next.name} onPress={() => onStart(next.id)} />}
       </View>}
+      {blockedSession && <Copy>{blockedSession} O treino continua aberto.</Copy>}
       {!plans.length && <View style={styles.card}>
         <Heading style={styles.sectionTitle}>Nenhuma ficha por aqui</Heading>
         <Copy>{objective ? 'Crie uma ficha para começar a treinar com este objetivo.' : 'Aqui ficam as fichas que você criar sem escolher um objetivo.'}</Copy>
@@ -1016,14 +1037,14 @@ function ObjectivePlans({ objective, objectives, plans, activity, busy, session,
               accessibilityLabel={'Subir ' + plan.name} onPress={() => onMove(objective.id, plan.id, -1)} />}
             {index < plans.length - 1 && <Button compact disabled={busy} icon={ArrowDown} label="Descer"
               accessibilityLabel={'Descer ' + plan.name} onPress={() => onMove(objective.id, plan.id, 1)} />}
-          </View> : !session && <Button primary icon={Play} label="Iniciar treino" disabled={busy}
+          </View> : !session && !blockedSession && <Button primary icon={Play} label="Iniciar treino" disabled={busy}
             accessibilityLabel={'Iniciar ' + plan.name} onPress={() => onStart(plan.id)} />}
         </View>
       ))}
       {!organizing && <Button icon={Plus} label="Criar ficha" primary={!plans.length} disabled={busy} onPress={() => onEdit()} />}
     </ScrollView>
     {selected && panel?.mode === 'preview' && <PlanPreview plan={selected} close={close} session={session}
-      busy={busy} onStart={onStart} stats={activity.find(item => item.planId === selected.id)} />}
+      busy={busy} onStart={blockedSession ? undefined : onStart} stats={activity.find(item => item.planId === selected.id)} />}
     {selected && panel && panel.mode !== 'preview' && <LibrarySheet title={selected.name} close={close}>
       {panel.mode === 'actions' && <>
         <SheetItem icon={ClipboardList} label="Editar ficha" onPress={() => { close(); onEdit(selected); }} />
@@ -1036,7 +1057,7 @@ function ObjectivePlans({ objective, objectives, plans, activity, busy, session,
         <SheetItem icon={Archive} label="Arquivar ficha" onPress={() => setPanel({ mode: 'archive', plan: selected })} />
         <SheetItem icon={Trash2} destructive label="Excluir ficha" onPress={() => setPanel({ mode: 'delete', plan: selected })} />
       </>}
-      {panel.mode === 'archive' && (session?.planId === selected.id
+      {panel.mode === 'archive' && (blockedPlanId === selected.id ? <Copy>{blockedSession}</Copy> : session?.planId === selected.id
         ? <Copy>Finalize ou descarte o treino em andamento antes de arquivar esta ficha.</Copy>
         : <>
           <Copy>Arquivar “{selected.name}”? O histórico será preservado. Você poderá restaurá-la em Fichas arquivadas.</Copy>

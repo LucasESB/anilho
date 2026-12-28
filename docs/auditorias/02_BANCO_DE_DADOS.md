@@ -213,3 +213,47 @@ Executar em instalação descartável com dados sintéticos, sem conexão desde 
 7. [ ] **B07/B08** medir abertura fria e quente, latência de salvar série, uso de disco e janela curta com fichas realistas em Android e iOS. Reavaliar índices só com planos e custos de escrita comparáveis.
 
 Nenhuma correção foi aplicada. A prioridade imediata é recuperar o acesso aos dados locais preservando integralmente os registros afetados.
+
+## Acompanhamento da correção B02 · P0
+
+**Estado.** Correção implementada e verificada em SQLite em memória. Aceite em aparelho pendente. O diagnóstico acima descreve a versão auditada antes da mudança. Esquema mantido na versão 21.
+
+### Causa e caminhos de dados
+
+A abertura reunia todas as fichas, inclusive arquivadas, e a sessão ativa. readPlans e readSets usavam JSON.parse com asserção de tipo. Um erro de sintaxe rejeitava a operação inteira. JSON válido com estrutura incorreta chegava ao editor, à prévia, às regras de elegibilidade, à formatação do histórico e ao guia. O valor textual null podia perder a distinção em relação ao NULL do banco. O tratamento global de falhas deixava apenas a mesma tentativa disponível.
+
+- A migração v6 cria as colunas. A v13 só verifica ausência no modelo antigo. A importação v1 lê séries antes dessas colunas. Nenhuma dessas etapas precisa decodificar cadência.
+- writePlanBlocks grava as quatro fases numéricas do editor ou da revisão em plan_exercise.tempo. duplicatePlan copia o texto por SQL. capture transfere a cadência à última série e guarda a referência inicial. A leitura estrita da origem precede essas cópias. A sessão é relida antes do commit.
+- readSession interpreta session_set.tempo na retomada, nos comandos, na revisão e no detalhe finalizado. Listas e totais do histórico usam SQL independente. Referências tradicionais, gráficos e recordes continuam exigindo ausência de método especial. O filtro IS NULL não promove JSON inválido a série tradicional.
+
+### Validação e isolamento
+
+- src/workout.ts compartilha o domínio do editor com isTempo. Objeto com descent e ascent inteiros de 1 a 999.999.999 segundos, bottomPause e topPause de 0 a 999.999.999. Rejeita arrays, tipos incorretos, fases ausentes, frações e não finitos. isTempoDraft aceita as quatro strings de edição, inclusive vazias. A confirmação exige valores válidos.
+- src/storage.ts usa readTempo para distinguir NULL, objeto válido e CadenceError. Rejeita combinações com circuito, etapas, rest-pause e posição incompatível. Valida também cadência em rascunhos e na referência antes da comparação. A listagem separa avisos e fichas completas. A ordenação ignora as indisponíveis sem trocar sua posição. Ações específicas validam na fila transacional, inclusive edição, exclusão, restauração, duplicação e início. Revisão exige sessão íntegra, referência compatível e ficha sem conflito.
+- App.tsx mostra em Minhas fichas o primeiro problema de cada ficha afetada, inclusive arquivada, com nome, ID e exercício. Uma ativa inválida tem aviso próprio com treino, exercício e série. Ela continua no SQLite, com descanso e exclusividade, sem retomada, descarte ou novo início. O detalhe inválido abre um alerta com Fechar, sem registrar nova tentativa global. src/PlanReview.tsx informa indisponibilidade na comparação. Alertas de cadência não interceptam falhas de SQLite.
+- AGENTS.md registra as regras. Nenhuma leitura corrige ou substitui o texto original.
+
+### Evidências e regressão
+
+tests/skip.cjs usa apenas dados sintéticos em DatabaseSync(':memory:'). Antes da implementação, os cinco primeiros testes B02 falharam com SyntaxError. O texto de abertura de objeto isolado derrubou a carga de ficha ativa, arquivada e sessão ativa, além do detalhe finalizado. A string vazia interrompeu o lote de formatos. Os mesmos cinco passaram após a mudança. Três casos adicionais cobrem conflitos de métodos, rascunhos e revisão. A fixture antiga de super slow passou a usar o objeto do editor. O array de quatro números permanece como caso inválido.
+
+Os testes comparam as linhas antes e depois das leituras e operações recusadas, inclusive o texto original, metas, execução, nota, orientação, descanso e referência conforme o cenário. Incluem várias fichas inválidas, acesso independente, nova instância do módulo na mesma conexão e bloqueio de um segundo treino.
+
+| Comando | Resultado |
+|---|---|
+| npm run typecheck | Sem erros |
+| node --test --test-name-pattern=B01 tests/skip.cjs | 9/9 |
+| node --test --test-name-pattern=B02 tests/skip.cjs | 8/8 |
+| node --test tests/skip.cjs | 45/45, incluindo os dois grupos, zero pulos |
+| npx expo export --platform all --output-dir .expo-export | Saída 0, bundles Android e iOS |
+
+### Riscos residuais e aceite pendente
+
+A sessão comprometida impede novos treinos até a correção dos dados. Não há reparo automático ou ferramenta de recuperação nesta etapa. A02 continua aberto para outras falhas persistentes e repetição após commit. A03 continua aberto para validação geral de rascunhos, referências e legado fora da cadência. Os testes não montam a interface nem comprovam WAL, ponte nativa ou encerramento real.
+
+Em instalações descartáveis Android e iOS, usar exclusivamente uma base sintética e conferir em modo avião os seguintes cenários.
+
+1. Preparar fichas válidas e inválidas, ativas e arquivadas. Reiniciar, localizar os avisos, abrir prévias válidas e iniciar uma ficha íntegra. Conferir registro em um toque, guia e demais métodos.
+2. Fechar durante descanso e retomar a sessão íntegra com outra ficha inválida. Repetir com descanso pausado. Conferir cargas, repetições, nota e orientação.
+3. Em outra cópia, invalidar a cadência da ativa. Reabrir duas vezes, navegar entre fichas, biblioteca disponível, histórico e estatísticas. Confirmar que a ativa permanece única e que não há descarte ou início concorrente.
+4. Abrir detalhe finalizado inválido, fechar o alerta e abrir outro válido. Conferir Voltar no Android, VoiceOver e TalkBack. Verificar edição, duplicação e revisão de fichas íntegras e bloqueio das afetadas. Comparar IDs, texto bruto e linhas preservadas com a cópia anterior.

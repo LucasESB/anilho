@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { canSkipExercise, canRemoveExtra, validateExtra, type ExtraInput } from './workout';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import { canEditSets, canReplaceExercise, loadTargets, circuitFor, DEFAULT_REST_SECONDS, exerciseNameKey, isSetComplete, isSetPending, MUSCLE_GROUPS, objectiveKey, parseSet, plannedSet, remainingMs, restAfterCircuitSet, validatePlan, validateSet, type Circuit, type DropStep, type Exercise, type HistoryEntry, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanActivity, type PlanDraft, type Rest,
-  TEMPO_PHASES, type Session, type SetInput, type SetValues, type Tempo, type TrainingSet, type WorkoutPeriod } from './workout';
+  TEMPO_PHASES, isTempo, isTempoDraft, type Session, type SetInput, type SetValues, type Tempo, type TrainingSet, type WorkoutPeriod } from './workout';
 
 const schema = `
   CREATE TABLE plan (
@@ -400,6 +400,7 @@ export function classifyLibraryExercise(id: number, muscleGroup: MuscleGroup) {
 }
 
 async function capture(db: SQLiteDatabase, planId: number, startedAt: number, legacy = false) {
+  const plan = legacy ? undefined : (await readPlans(db, planId))[0];
   const title = legacy ? 'p.objective' : "COALESCE(o.name, '')";
   const objective = legacy ? '' : 'LEFT JOIN objective o ON o.id = p.objectiveId';
   const created = await db.runAsync(`INSERT INTO session (planId, name, division, objective, startedAt)
@@ -445,7 +446,7 @@ async function capture(db: SQLiteDatabase, planId: number, startedAt: number, le
       UNION ALL SELECT setId, step + 1, total, reps FROM blocks WHERE step < total
     ) INSERT INTO session_drop (setId, step, targetReps, reps)
       SELECT setId, step, reps, reps FROM blocks`, planId, id);
-    const [plan] = await readPlans(db, planId);
+    if (!plan) throw new Error('Ficha indisponível');
     const rows = await db.getAllAsync<{ id: number; exercise: number }>(
       'SELECT id, exercise FROM session_set WHERE sessionId = ? ORDER BY number', id);
     const setIds = Object.fromEntries(plan.exercises.map(e =>
@@ -493,12 +494,32 @@ async function importPrototype(db: SQLiteDatabase, raw: string) {
   }
 }
 
+export class CadenceError extends Error {
+  constructor(location: string) {
+    super('Não foi possível carregar a cadência de ' + location + '. Os dados originais foram preservados.');
+  }
+}
+
+// Only SQL NULL means absence. Invalid rows must never reach a Plan or Session.
+function readTempo(raw: unknown, compatible: boolean, location: string): Tempo | null {
+  if (raw === null) return null;
+  if (!compatible || typeof raw !== 'string') throw new CadenceError(location);
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new CadenceError(location);
+  }
+  if (!isTempo(value)) throw new CadenceError(location);
+  return value;
+}
+
 async function readSets(db: SQLiteDatabase, id: number, legacy = false) {
   const rows = await db.getAllAsync<Omit<TrainingSet, 'drops' | 'tempo'> & { tempo: string | null }>(`
     SELECT id, exercise, number, targetGrams, targetReps, grams, reps, completedAt,
     ${legacy ? 'NULL AS restPauseSeconds, NULL AS tempo, NULL AS stoppedAt' : 'restPauseSeconds, tempo, stoppedAt'}
     FROM session_set WHERE sessionId = ? ORDER BY exercise, number`, id);
-  return rows.map(({ tempo, ...set }) => ({ ...set, tempo: tempo === null ? null : JSON.parse(tempo) as Tempo }));
+  return rows;
 }
 
 async function readSession(db: SQLiteDatabase, id?: number): Promise<Session | null> {
@@ -514,13 +535,22 @@ async function readSession(db: SQLiteDatabase, id?: number): Promise<Session | n
   const baseSets = await readSets(db, header.id);
   const drops = await db.getAllAsync<DropStep & { setId: number }>(`SELECT d.setId, d.step, d.grams, d.reps, d.completedAt
     FROM session_drop d JOIN session_set s ON s.id = d.setId WHERE s.sessionId = ? ORDER BY d.step`, header.id);
-  const sets = baseSets.map((set) => ({
-    ...set, drops: drops.filter((step) => step.setId === set.id),
-  }));
   // New extras have NULL order and follow all explicitly ordered occurrences.
   const exercises = await db.getAllAsync<Session['exercises'][number]>(`
     SELECT id, libraryId, originalLibraryId, originalName, note, CASE WHEN originalName IS NULL OR originalLibraryId IS libraryId THEN guidance END AS guidance, skipped, position, name, detail, rest
     FROM session_exercise WHERE sessionId = ? ORDER BY displayOrder IS NULL, displayOrder, position`, header.id);
+  const sets = baseSets.map((set, index) => {
+    const steps = drops.filter(step => step.setId === set.id);
+    if (set.tempo === null) return { ...set, drops: steps, tempo: null };
+    const exercise = exercises.find(e => e.position === set.exercise)!;
+    const incompatible = baseSets.some(row => row.exercise === set.exercise &&
+      (row.targetReps === null || row.restPauseSeconds !== null || row.stoppedAt !== null ||
+        drops.some(step => step.setId === row.id)));
+    const compatible = !incompatible && baseSets[index + 1]?.exercise !== set.exercise
+      && !circuitFor(circuits, set.exercise) && !exercise.id.startsWith('extra-') && exercise.originalName === null;
+    const location = `“${header.name}” (treino #${header.id}), ${exercise.name}, série ${set.number} (#${set.id})`;
+    return { ...set, drops: steps, tempo: readTempo(set.tempo, compatible, location) };
+  });
   const rank = new Map(exercises.map((item, index) => [item.position, index]));
   for (const circuit of circuits) {
     for (let i = 1; i < circuit.size; i++) rank.set(circuit.position + i, rank.get(circuit.position)!);
@@ -547,7 +577,7 @@ async function writeRest(db: SQLiteDatabase, id: number, rest: Rest | null) {
   id, rest.source, 'endsAt' in rest ? rest.endsAt : null, 'pausedMs' in rest ? rest.pausedMs : null);
 }
 
-async function readPlans(db: SQLiteDatabase, id?: number): Promise<Plan[]> {
+async function readPlans(db: SQLiteDatabase, id?: number, blocked?: string[]): Promise<Plan[]> {
   const args = id === undefined ? [] : [id];
   const filter = id === undefined ? '' : 'WHERE planId = ?';
   const headers = await db.getAllAsync<Omit<Plan, 'exercises' | 'circuits'>>(`SELECT p.id, p.name, p.division, p.archivedAt,
@@ -564,17 +594,31 @@ async function readPlans(db: SQLiteDatabase, id?: number): Promise<Plan[]> {
     `SELECT planId, exercise, grams, reps FROM plan_drop ${filter} ORDER BY planId, exercise, step`, ...args);
   const circuits = await db.getAllAsync<Circuit & { planId: number }>(
     `SELECT planId, position, size, rounds, rest FROM plan_circuit ${filter} ORDER BY planId, position`, ...args);
-  return headers.map((header) => ({
-    ...header,
-    circuits: circuits.filter((circuit) => circuit.planId === header.id).map(({ planId, ...circuit }) => circuit),
-    exercises: exercises.filter((exercise) => exercise.planId === header.id).map(({ restPauseSeconds, restPauseBlocks, tempo, ...exercise }) => ({
-      ...exercise, sets: sets.filter((set) => set.planId === header.id && set.exercise === exercise.position),
-      drops: drops.filter((step) => step.planId === header.id && step.exercise === exercise.position),
-      restPause: restPauseSeconds !== null && restPauseBlocks !== null
-        ? { seconds: restPauseSeconds, blocks: restPauseBlocks } : null,
-      tempo: tempo === null ? null : JSON.parse(tempo) as Tempo,
-    })),
-  }));
+  const plans: Plan[] = [];
+  for (const header of headers) {
+    const blocks = circuits.filter(c => c.planId === header.id).map(({ planId, ...c }) => c);
+    try {
+      const items = exercises.filter(e => e.planId === header.id).map(({ restPauseSeconds, restPauseBlocks, tempo, ...exercise }) => {
+        const targets = sets.filter(set => set.planId === header.id && set.exercise === exercise.position);
+        const steps = drops.filter(step => step.planId === header.id && step.exercise === exercise.position);
+        const compatible = targets.length > 0 && !steps.length && restPauseSeconds === null
+          && restPauseBlocks === null && !circuitFor(blocks, exercise.position);
+        const kind = header.archivedAt === null ? 'ficha' : 'ficha arquivada';
+        const location = `“${header.name}” (${kind} #${header.id}), exercício ${exercise.position + 1} · ${exercise.name}`;
+        return {
+          ...exercise, sets: targets, drops: steps,
+          restPause: restPauseSeconds !== null && restPauseBlocks !== null
+            ? { seconds: restPauseSeconds, blocks: restPauseBlocks } : null,
+          tempo: readTempo(tempo, compatible, location),
+        };
+      });
+      plans.push({ ...header, circuits: blocks, exercises: items });
+    } catch (error) {
+      if (!blocked || !(error instanceof CadenceError)) throw error;
+      blocked.push(error.message);
+    }
+  }
+  return plans;
 }
 
 const hasEffort = 'EXISTS (SELECT 1 FROM session_set effort WHERE effort.sessionId = s.id AND effort.completedAt IS NOT NULL)';
@@ -605,7 +649,8 @@ async function findOrCreateObjective(db: SQLiteDatabase, input: string) {
 }
 
 async function readLibrary(db: SQLiteDatabase) {
-  return { plans: await readPlans(db), objectives: await readObjectives(db), last: await lastWorkoutRef(db) };
+  const blockedPlans: string[] = [];
+  return { plans: await readPlans(db, undefined, blockedPlans), blockedPlans, objectives: await readObjectives(db), last: await lastWorkoutRef(db) };
 }
 
 function lastWorkoutRef(db: SQLiteDatabase) {
@@ -627,17 +672,40 @@ export function loadWorkout() {
       SELECT planId, MAX(endedAt) AS lastAt, COALESCE(SUM(elapsed), 0) AS duration, COUNT(elapsed) AS completed
       FROM workouts GROUP BY planId ORDER BY lastAt DESC, MAX(id) DESC
     `);
-    return { ...await readLibrary(db), session: await readSession(db), activity };
+    let session: Session | null = null;
+    let blockedSession: string | undefined;
+    let blockedPlanId: number | undefined;
+    try {
+      session = await readSession(db);
+    } catch (error) {
+      if (!(error instanceof CadenceError)) throw error;
+      blockedSession = error.message;
+      blockedPlanId = (await db.getFirstAsync<{ planId: number }>('SELECT planId FROM session WHERE endedAt IS NULL'))?.planId;
+    }
+    return { ...await readLibrary(db), session, blockedSession, blockedPlanId, activity };
   });
 }
 
 type SavedPlanDraft = { draft: PlanDraft; objectiveId?: number };
+
+function checkDraftTempo(draft: PlanDraft) {
+  for (const [index, block] of draft.blocks.entries()) {
+    const items = block.kind === 'exercise' ? [block.exercise] : block.exercises;
+    for (const item of items) {
+      if (!('tempo' in item) || item.tempo == null) continue;
+      if (block.kind === 'circuit' || block.exercise.drops?.length || block.exercise.restPause || !isTempoDraft(item.tempo)) {
+        throw new CadenceError(`“${draft.name}”, bloco ${index + 1} · ${item.name} no rascunho`);
+      }
+    }
+  }
+}
 
 export function loadPlanDraft(scope: string) {
   return access(async (db) => {
     const row = await db.getFirstAsync<{ content: string }>('SELECT content FROM plan_draft WHERE scope = ?', scope);
     if (!row) return undefined;
     const { draft, objectiveId } = JSON.parse(row.content) as SavedPlanDraft;
+    checkDraftTempo(draft);
     if (objectiveId === undefined) return draft;
     const objective = await db.getFirstAsync<{ name: string }>('SELECT name FROM objective WHERE id = ?', objectiveId);
     return { ...draft, objective: objective?.name ?? draft.objective };
@@ -646,6 +714,7 @@ export function loadPlanDraft(scope: string) {
 
 export function savePlanDraft(scope: string, content: SavedPlanDraft) {
   return access(async (db) => {
+    checkDraftTempo(content.draft);
     await db.runAsync(`INSERT INTO plan_draft (scope, content) VALUES (?, ?)
       ON CONFLICT(scope) DO UPDATE SET content = excluded.content`, scope, JSON.stringify(content));
   }, true);
@@ -661,12 +730,15 @@ export function movePlanInObjective(objectiveId: number, planId: number, directi
   return access(async (db) => {
     const members = await db.getAllAsync<{ id: number; objectivePosition: number }>(
       'SELECT id, objectivePosition FROM plan WHERE objectiveId = ? AND archivedAt IS NULL ORDER BY objectivePosition', objectiveId);
-    const index = members.findIndex((plan) => plan.id === planId);
+    const { plans } = await readLibrary(db);
+    const available = new Set(plans.map(plan => plan.id));
+    const ordered = members.filter(plan => available.has(plan.id));
+    const index = ordered.findIndex((plan) => plan.id === planId);
     if (index < 0) throw new Error('Ficha indisponível neste objetivo.');
-    const neighbor = members[index + direction];
+    const neighbor = ordered[index + direction];
     if (neighbor) {
       await db.runAsync('UPDATE plan SET objectivePosition = NULL WHERE id = ?', planId);
-      await db.runAsync('UPDATE plan SET objectivePosition = ? WHERE id = ?', members[index].objectivePosition, neighbor.id);
+      await db.runAsync('UPDATE plan SET objectivePosition = ? WHERE id = ?', ordered[index].objectivePosition, neighbor.id);
       await db.runAsync('UPDATE plan SET objectivePosition = ? WHERE id = ?', neighbor.objectivePosition, planId);
     }
     return readLibrary(db);
@@ -675,6 +747,7 @@ export function movePlanInObjective(objectiveId: number, planId: number, directi
 
 export function assignPlan(planId: number, objectiveId: number | null) {
   return access(async (db) => {
+    await readPlans(db, planId);
     const position = await nextObjectivePosition(db, objectiveId);
     await db.runAsync('UPDATE plan SET objectiveId = ?, objectivePosition = ? WHERE id = ?',
       objectiveId, position, planId);
@@ -683,6 +756,7 @@ export function assignPlan(planId: number, objectiveId: number | null) {
     const row = await db.getFirstAsync<{ content: string }>('SELECT content FROM plan_draft WHERE scope = ?', scope);
     if (row) {
       const saved: SavedPlanDraft = JSON.parse(row.content);
+      checkDraftTempo(saved.draft);
       saved.objectiveId = objectiveId ?? undefined;
       saved.draft.objective = (await readObjectives(db)).find(item => item.id === objectiveId)?.name ?? '';
       await db.runAsync('UPDATE plan_draft SET content = ? WHERE scope = ?', JSON.stringify(saved), scope);
@@ -704,6 +778,7 @@ async function availableName(db: SQLiteDatabase, objectiveId: number | null, nam
 
 export function archivePlan(id: number) {
   return access(async db => {
+    await readPlans(db, id);
     const result = await db.runAsync(`UPDATE plan SET archivedAt = ? WHERE id = ? AND archivedAt IS NULL
       AND NOT EXISTS (SELECT 1 FROM session WHERE planId = plan.id AND endedAt IS NULL)`, Date.now(), id);
     if (!result.changes) throw new Error('Ficha indisponível ou em treino');
@@ -713,6 +788,7 @@ export function archivePlan(id: number) {
 
 export function restorePlan(id: number) {
   return access(async db => {
+    await readPlans(db, id);
     const plan = await db.getFirstAsync<{ name: string; objectiveId: number | null }>(
       `SELECT p.name, o.id AS objectiveId FROM plan p LEFT JOIN objective o ON o.id = p.objectiveId
        WHERE p.id = ? AND p.archivedAt IS NOT NULL`, id);
@@ -727,6 +803,7 @@ export function restorePlan(id: number) {
 
 export function deletePlan(id: number) {
   return access(async (db) => {
+    await readPlans(db, id);
     await db.runAsync('DELETE FROM plan_draft WHERE scope = ?', `plan:${id}`);
     await db.runAsync('DELETE FROM plan_set WHERE planId = ?', id);
     await db.runAsync('DELETE FROM plan_exercise WHERE planId = ?', id);
@@ -766,6 +843,7 @@ export function saveObjective(id: number | undefined, input: string) {
 
 export function savePlan(id: number | undefined, draft: PlanDraft, draftScope?: string) {
   return access(async (db) => {
+    checkDraftTempo(draft);
     const error = validatePlan(draft);
     if (error) throw new Error(error);
 
@@ -780,7 +858,7 @@ export function savePlan(id: number | undefined, draft: PlanDraft, draftScope?: 
         VALUES (?, ?, '', '', ?, ?)`, planId, name, objectiveId, position);
     } else {
       planId = id;
-      original = (await readPlans(db)).find((plan) => plan.id === id);
+      [original] = await readPlans(db, id);
       if (!original || original.archivedAt !== null) throw new Error('Ficha indisponível');
       await db.runAsync('UPDATE plan SET name = ? WHERE id = ?', name, planId);
       if (original.objectiveId !== objectiveId) {
@@ -868,6 +946,11 @@ async function readReview(db: SQLiteDatabase, id: number) {
     return null;
   }
   if (!Array.isArray(base?.plan?.exercises) || !Array.isArray(base.plan.circuits)) return null;
+  for (const e of base.plan.exercises) {
+    if (e.tempo !== null && (!isTempo(e.tempo) || e.drops.length || e.restPause || circuitFor(base.plan.circuits, e.position))) {
+      throw new CadenceError(`“${base.plan.name}”, exercício ${e.position + 1} · ${e.name} na referência do treino #${id}`);
+    }
+  }
   const diff = comparePlan(base, session);
   if (!diff?.changes.length) return null;
   let conflict = !!row.stale || row.active === null || !!row.hasDraft;
@@ -899,6 +982,7 @@ export function updateFromWorkout(id: number, selection: Selection) {
 
 export function duplicatePlan(id: number) {
   return access(async (db) => {
+    await readPlans(db, id);
     const original = await db.getFirstAsync<{ name: string; objectiveId: number | null }>(
       'SELECT p.name, o.id AS objectiveId FROM plan p LEFT JOIN objective o ON o.id = p.objectiveId WHERE p.id = ?', id);
     if (!original) throw new Error('Ficha indisponível para duplicação');
@@ -916,8 +1000,8 @@ export function duplicatePlan(id: number) {
       SELECT ?, exercise, step, grams, reps FROM plan_drop WHERE planId = ?`, copyId, id);
     await db.runAsync(`INSERT INTO plan_circuit (planId, position, size, rounds, rest)
       SELECT ?, position, size, rounds, rest FROM plan_circuit WHERE planId = ?`, copyId, id);
-    const plans = await readPlans(db);
-    return { plans, copy: plans.find((plan) => plan.id === copyId)! };
+    const library = await readLibrary(db);
+    return { ...library, copy: library.plans.find((plan) => plan.id === copyId)! };
   }, true);
 }
 

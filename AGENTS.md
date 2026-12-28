@@ -64,6 +64,12 @@
 - A migração 20 → 21 cria plan_baseline e gatilhos de invalidação. Capture a ficha e os IDs das séries na abertura. Não reconstrua referências antigas. Em updateFromWorkout releia a sessão finalizada e valide a referência na fila transacional. Reutilize writePlanBlocks e consuma a referência na mesma transação.
 - Execute node --test tests/skip.cjs e confira CA-37 a CA-42 em aparelho, inclusive em modo avião.
 
+## Leitura segura da cadência
+
+- Em plan_exercise.tempo e session_set.tempo, só NULL do SQLite representa ausência. Use readTempo e isTempo. Valide as quatro fases e a compatibilidade do método antes de expor uma ficha ou sessão. Rascunhos mantêm as fases como texto, inclusive campos em edição.
+- Isole CadenceError apenas na listagem e na abertura. Mantenha o aviso com a identificação do registro. Não enfileire nova tentativa automática nem converta uma ocorrência inválida em tradicional. Uma sessão bloqueada continua ativa no banco e impede novo início.
+- Em comandos, releia a entidade inteira na transação e recuse alterações destrutivas ou cópias de dados inválidos. Não repare o JSON durante a leitura. Execute node --test --test-name-pattern=B02 tests/skip.cjs.
+
 ## Dados locais
 
 - `src/workout.ts` reúne tipos, validações e formatação. A interface usa kg e aceita vírgula ou ponto como separador decimal. O banco armazena a carga em gramas inteiros, com `null` para carga em branco.
