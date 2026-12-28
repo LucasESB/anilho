@@ -127,6 +127,14 @@ Na abertura, permitir tentar carregar novamente sem oferecer comandos sobre uma 
 
 Durante uma gravação, impedir comandos concorrentes. Manter os campos de edição em caso de rejeição e pedir confirmação antes de sair com alterações não salvas. Em dúvida sobre o resultado, oferecer **Recarregar dados** para verificar a gravação. Se falhar a atualização da tela após gravar, recarregar os dados locais sem repetir o comando. Se a recuperação continuar indisponível, permitir sair com confirmação e consultar Histórico e Evolução quando disponíveis. Exigir recarga antes de liberar alterações. Preservar os bloqueios específicos de cadência.
 
+### 4.10. Dados locais incompatíveis
+
+Ao abrir uma ficha ou criar uma nova, recuperar os textos ainda em edição, inclusive campos em branco e circuitos incompletos. Se não for possível interpretar o rascunho, informar o problema e permitir fechar o aviso. Preservar o rascunho e bloquear operações que o substituiriam ou apagariam. Manter as outras fichas acessíveis.
+
+No resumo, se a referência armazenada for incompatível, informar que o treino foi salvo e manter a ficha original. Permitir sair sem aplicar mudanças. Sessões antigas sem referência continuam sem oferta de atualização.
+
+Na primeira importação do protótipo, se houver dados incompatíveis, avisar que o treino anterior foi preservado sem importação. Permitir continuar usando o aplicativo. Não importar apenas parte dos registros recebidos.
+
 ## 5. Modelo de dados local
 
 Proposta inicial de **Expo (React Native), TypeScript e SQLite via expo-sqlite**. SQLite é a fonte de verdade, e o estado de tela é reconstituído a partir dele. Tipar entradas e estados no TypeScript, validar também no limite de persistência e versionar o esquema com migrações que preservem dados existentes.

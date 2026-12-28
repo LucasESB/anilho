@@ -3,7 +3,7 @@ import { StyleSheet, View } from 'react-native';
 import { Button, Copy, Field, Heading, Touch } from './ui';
 import { colors, fonts } from './theme';
 import { previewPlan, type Selection } from './planChanges';
-import { UnconfirmedWrite, CadenceError, reviewPlan, updateFromWorkout } from './storage';
+import { UnconfirmedWrite, CadenceError, WorkoutRuleError, reviewPlan, updateFromWorkout } from './storage';
 import type { PlanBlockDraft } from './workout';
 
 function describe(block: PlanBlockDraft) {
@@ -22,23 +22,23 @@ type Props = {
 
 export function PlanReview({ id, busy, dismiss, saved, perform, selection: edited, select }: Props) {
   const [review, setReview] = useState<Awaited<ReturnType<typeof reviewPlan>>>();
-  const [cadenceError, setCadenceError] = useState<string>();
+  const [reviewError, setReviewError] = useState<string>();
   const [saveFailed, setSaveFailed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let live = true;
-    reviewPlan(id).then(result => {
+    reviewPlan(id, true).then(result => {
       if (!live) return;
       setReview(result);
     }).catch(error => {
       if (!live) return;
-      if (error instanceof CadenceError) setCadenceError(error.message);
+      if (error instanceof CadenceError || error instanceof WorkoutRuleError) setReviewError(error.message);
       else setFailed(true);
     });
     return () => { live = false; };
   }, [id, attempt]);
-  if (cadenceError) return <Copy accessibilityRole="alert">{cadenceError} A ficha não foi atualizada.</Copy>;
+  if (reviewError) return <Copy accessibilityRole="alert">{reviewError} A ficha não foi atualizada.</Copy>;
   if (failed) return <Button variant="outline" label="Tentar comparar a ficha novamente"
     onPress={() => { setFailed(false); retry(attempt + 1); }} />;
   if (!review) return null;

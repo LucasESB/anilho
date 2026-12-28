@@ -264,3 +264,43 @@ Usar build instalado de teste, dados descartáveis, Android e iOS em modo avião
 6. Falhar a atualização da tela após finalizar. Conferir histórico único e ausência de ativa. Em outro treino, editar metas da revisão, abrir detalhes e voltar, induzir falha ao atualizar a ficha e conferir aplicação única e histórico intacto. Repetir com rascunho conflitante e cadência inválida conforme B02.
 
 Permanecem sem comprovação a ponte Expo, WAL em disco, erro real de E/S, morte do processo, latência da escrita TEMP adicional por comando e interação dos modais com o retorno físico. Uma promessa que nunca termina ainda pode reter a fila. A recuperação cobre exceções na aplicação do resultado, sem capturar falhas posteriores de renderização React. A03 deve validar estruturas de rascunhos, referências e legado, inclusive JSON válido com arrays ou campos ausentes, preservar originais e distinguir ausência de incompatibilidade. Sem reparo automático nesta etapa.
+
+## Acompanhamento da correção A03 · P1
+
+### Causa e alcance
+
+O tipo SavedPlanDraft era atribuído por asserção ou anotação na leitura. O editor e a troca de objetivo percorriam blocos sem comprovar sua forma. A revisão verificava os arrays externos e lia elementos antes de comparePlan. O importador v1 tolerava linhas sem correspondência, usava a primeira duplicata e substituía entradas inválidas por carga vazia ou meta. B01 (cbd9a5f), B02 (5aedc7f) e A02 (ad2a55a) já protegiam, respectivamente, a migração, a cadência e a recuperação de operações.
+
+### Matriz de leitura
+
+| Origem e consumidor | Proteção anterior | Tratamento atual |
+| --- | --- | --- |
+| plan_draft.content em loadPlanDraft e assignPlan | Parcial, apenas cadência após conversão direta | readDraft distingue linha ausente, sintaxe e estrutura. isSavedDraft valida cabeçalho, objetivo opcional, blocos, IDs, estações, orientações, metas, descanso e métodos. |
+| Mesmo escopo em savePlanDraft, savePlan, discardPlanDraft e deletePlan | Sem proteção estrutural do conteúdo anterior | Releitura transacional antes de sobrescrever ou remover. Um erro mantém a ficha e o texto original. |
+| Migração 12 → 13 | B01 protegia sintaxe, escopo e campos externos com CASE e json_valid | Mantém a verificação SQL e preserva o modelo se a estrutura interna for desconhecida. |
+| plan_baseline.snapshot em readReview e updateFromWorkout | Parcial, forma externa, cadência, IDs e metas sobreviventes | isBaseline verifica cabeçalho, posições, circuitos contíguos sem sobreposição, ocorrências, séries, cargas, repetições, métodos e listas de IDs. comparePlan confere vínculos e metas. A aplicação repete a leitura e verifica a ficha atual. |
+| plan_exercise.tempo e session_set.tempo | B02 completa para a cadência | readTempo usa decode e isTempo, mantém a compatibilidade do método, o contexto de CadenceError e a distinção de NULL. |
+| AsyncStorage anilho.session.v1 na versão zero | Parcial, cabeçalho e coerções por linha | isPrototype confere data, IDs, pares exercício/série, valores, conclusão e descanso exclusivo ligado a uma conclusão. Importa o lote validado em transação ou avisa e mantém a fonte. |
+| AsyncStorage de vibração e incremento em App.tsx | Comparação literal para vibração e lista numérica para incremento | Só o texto true ativa vibração. O incremento exige a representação textual de uma opção disponível. Nenhuma gravação na leitura. |
+
+A produção centraliza JSON.parse em decode com resultado unknown. A ausência da linha ou chave é tratada antes da leitura. Um invólucro diferencia JSON nulo de sintaxe inválida. Os textos do editor podem estar incompletos, inclusive fases de cadência, contagem, carga e repetições. A validação final continua em validatePlan. A carga vazia continua distinta de zero.
+
+JSON.stringify grava rascunhos, cadência e referência. Os demais usos produzem chaves de interface, uma comparação ordenada de estruturas e o parâmetro transitório de json_each na reordenação. Não há conversão direta do JSON persistido com as. Os tipos genéricos das consultas relacionais continuam sendo contratos com o SQLite. A verificação de integridade geral das linhas relacionais permanece fora deste item.
+
+### Arquivos e evidências
+
+- src/persisted.ts concentra os validadores e as classes de erro compartilhadas. src/storage.ts preserva os exports, a fila, o recibo e o esquema v21. App.tsx apresenta o aviso da importação e src/PlanReview.tsx comunica a indisponibilidade da referência sem impedir a saída. AGENTS.md e ANILHO_ESPECIFICACAO.md registram as regras.
+- Antes da mudança, três testes A03 em tests/skip.cjs falharam. Um objeto vazio provocou TypeError ao acessar blocks, um exercício nulo provocou TypeError em tempo e a importação ilegível não gerou aviso. Na primeira suíte após a mudança, a mensagem do limite de 500 caracteres perdeu especificidade. A mensagem foi recuperada e o teste original passou.
+- Sete testes A03 cobrem formatos incompatíveis, leitura e gravações bloqueadas, isolamento de escopos, reabertura, referências internas, ida e volta dos serializadores, legado esparso, pausa, descanso ativo e falha antes do commit. B01 ganhou um caso com bloco nulo. Todos usam dados sintéticos e DatabaseSync em memória.
+- Node 22.21.0. npm run typecheck passou. node --test tests/skip.cjs passou em 62/62. Execuções filtradas com --test-name-pattern passaram em B01 10/10, B02 8/8, A02 9/9 e A03 7/7. Os grupos fazem parte do total. Não há outra suíte em tests. npx expo export --platform all --output-dir .expo-export gerou Android e iOS.
+
+### Riscos residuais e roteiro em aparelho
+
+A compatibilidade v1 segue o modelo e os exemplos disponíveis no repositório. Não há amostra real de cada versão do protótipo. O aviso ocorre na abertura que processa a versão zero. A chave permanece intacta, sem reconciliação automática posterior (B03). Não há reparo automático de registros incompatíveis. A releitura no salvamento automático acrescenta uma consulta e validação por gravação. Reabrir o adaptador em memória não simula a morte do processo, WAL em disco, a ponte Expo ou a navegação nativa.
+
+Pendências em Android e iOS instalados, com bases de teste isoladas e modo avião
+
+1. Criar objetivo vazio, renomear com fichas e abrir homônimas. Salvar campos incompletos, orientação multilinha, circuito vazio, drops, pausa e cadência. Encerrar e retomar. Conferir carga vazia e zero.
+2. Abrir um rascunho incompatível, fechar o aviso e usar Voltar. Tentar mudar o objetivo e excluir a ficha. Conferir o conteúdo após reinício e editar outra ficha. Repetir com migração 12 → 13 e sessão com descanso.
+3. Finalizar com referência válida, voltar dos detalhes e aplicar uma vez. Repetir com referência incompatível, sair e conferir ficha, histórico e treino. Verificar os avisos de cadência e a recuperação A02 após interrupção.
+4. Em instalações separadas, importar sessão v1 com pausa e com descanso ativo. Introduzir linha inválida, verificar aviso, ausência de sessão parcial e preservação da chave. Medir a resposta do salvamento automático em ficha longa.

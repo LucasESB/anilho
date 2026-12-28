@@ -1,9 +1,11 @@
-import { comparePlan, previewPlan, type Baseline, type Selection } from './planChanges';
+import { WorkoutRuleError, CadenceError, decode, isBaseline, isPrototype, isSavedDraft, type PrototypeSession, type SavedPlanDraft } from './persisted';
+export { WorkoutRuleError, CadenceError } from './persisted';
+import { comparePlan, previewPlan, type Selection } from './planChanges';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { canSkipExercise, canRemoveExtra, validateExtra, type ExtraInput } from './workout';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
-import { canEditSets, canReplaceExercise, loadTargets, circuitFor, DEFAULT_REST_SECONDS, exerciseNameKey, isSetComplete, isSetPending, MUSCLE_GROUPS, objectiveKey, parseSet, plannedSet, remainingMs, restAfterCircuitSet, validatePlan, validateSet, type Circuit, type DropStep, type Exercise, type HistoryEntry, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanActivity, type PlanDraft, type Rest,
-  TEMPO_PHASES, isTempo, isTempoDraft, type Session, type SetInput, type SetValues, type Tempo, type TrainingSet, type WorkoutPeriod } from './workout';
+import { canEditSets, canReplaceExercise, loadTargets, circuitFor, DEFAULT_REST_SECONDS, exerciseNameKey, isSetComplete, isSetPending, MUSCLE_GROUPS, objectiveKey, parseSet, plannedSet, remainingMs, restAfterCircuitSet, validatePlan, type Circuit, type DropStep, type Exercise, type HistoryEntry, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanActivity, type PlanDraft, type Rest,
+  TEMPO_PHASES, isTempo, type Session, type SetInput, type SetValues, type Tempo, type TrainingSet, type WorkoutPeriod } from './workout';
 
 const schema = `
   CREATE TABLE plan (
@@ -58,6 +60,7 @@ const legacySets = `VALUES
     (1, 1, 1, 45000, 10), (1, 1, 2, 45000, 10), (1, 1, 3, 45000, 10),
     (1, 2, 1, 16000, 12), (1, 2, 2, 16000, 12), (1, 2, 3, 16000, 12)`;
 
+let legacyWarning: string | undefined;
 let connection: Promise<SQLiteDatabase> | undefined;
 let queue = Promise.resolve();
 
@@ -70,7 +73,13 @@ async function open() {
       const legacy = await AsyncStorage.getItem('anilho.session.v1');
       await db.withTransactionAsync(async () => {
         await db.execAsync(schema);
-        if (legacy) await importPrototype(db, legacy);
+        if (legacy !== null) {
+          const parsed = decode(legacy);
+          if (parsed && isPrototype(parsed.value)) await importPrototype(db, parsed.value);
+          else legacyWarning = parsed
+            ? 'O treino anterior tem dados incompatíveis. O original foi preservado sem importação.'
+            : 'Não foi possível ler o treino anterior. O original foi preservado sem importação.';
+        }
         await db.execAsync('PRAGMA user_version = 1');
       });
     }
@@ -247,7 +256,7 @@ async function open() {
             AND (SELECT COUNT(*) FROM plan_set WHERE planId = 1) = 9
             AND NOT EXISTS (${legacySets} EXCEPT SELECT * FROM plan_set WHERE planId = 1)
         `);
-        if (original) await db.execAsync(`
+        if (original && await draftsCompatible(db)) await db.execAsync(`
           DELETE FROM plan_set WHERE planId = 1;
           DELETE FROM plan_exercise WHERE planId = 1;
           DELETE FROM plan WHERE id = 1;
@@ -343,8 +352,6 @@ let checkPending: (() => Promise<void>) | undefined;
 export class UnconfirmedWrite<T> extends Error {
   constructor(readonly verify: () => Promise<T>) { super(); }
 }
-
-export class WorkoutRuleError extends Error {}
 
 // All reads and writes share this queue, including reads during a transaction.
 function access<T>(task: (db: SQLiteDatabase) => Promise<T>, write = false): Promise<T> {
@@ -506,15 +513,7 @@ async function capture(db: SQLiteDatabase, planId: number, startedAt: number, le
   return id;
 }
 
-async function importPrototype(db: SQLiteDatabase, raw: string) {
-  type LegacySet = SetInput & { id: string; exercise: number; number: number; done: boolean };
-  let old: { startedAt: number; sets: LegacySet[]; rest?: { source: string; endsAt?: number; pausedMs?: number } };
-  try {
-    old = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (!old || !Number.isSafeInteger(old.startedAt) || old.startedAt <= 0 || !Array.isArray(old.sets)) return;
+async function importPrototype(db: SQLiteDatabase, old: PrototypeSession) {
   // Reconstruct the template only to capture a session from the prototype.
   await db.execAsync(`
     INSERT INTO plan VALUES (1, 'Treino A', 'Membros superiores', 'Hipertrofia');
@@ -524,42 +523,26 @@ async function importPrototype(db: SQLiteDatabase, raw: string) {
   const id = await capture(db, 1, old.startedAt, true);
   const sets = await readSets(db, id, true);
   for (const set of sets) {
-    const match = old.sets.find((row) => row?.exercise === set.exercise && row.number === set.number);
+    const match = old.sets.find((row) => row.exercise === set.exercise && row.number === set.number);
     if (!match) continue;
-    const kg = typeof match.kg === 'string' && !validateSet(match.kg, '1') ? match.kg : '';
-    const reps = typeof match.reps === 'string' && !validateSet('', match.reps) ? match.reps : String(set.reps);
-    const values = parseSet({ kg, reps });
-    const done = match.done === true;
+    const values = parseSet(match);
+    const done = match.done;
     // The prototype did not record a completion timestamp.
     await db.runAsync('UPDATE session_set SET grams = ?, reps = ?, completedAt = ? WHERE id = ?',
       values.grams, values.reps, done ? old.startedAt : null, set.id);
     if (done && old.rest && old.rest.source === match.id) {
-      if (typeof old.rest.endsAt === 'number' && Number.isSafeInteger(old.rest.endsAt)) {
-        await writeRest(db, id, { source: set.id, endsAt: old.rest.endsAt });
-      } else if (typeof old.rest.pausedMs === 'number' && Number.isSafeInteger(old.rest.pausedMs) && old.rest.pausedMs > 0) {
-        await writeRest(db, id, { source: set.id, pausedMs: old.rest.pausedMs });
-      }
+      const rest = old.rest;
+      await writeRest(db, id, 'endsAt' in rest
+        ? { source: set.id, endsAt: rest.endsAt }
+        : { source: set.id, pausedMs: rest.pausedMs });
     }
   }
 }
 
-export class CadenceError extends Error {
-  constructor(location: string) {
-    super('Não foi possível carregar a cadência de ' + location + '. Os dados originais foram preservados.');
-  }
-}
-
-// Only SQL NULL means absence. Invalid rows must never reach a Plan or Session.
 function readTempo(raw: unknown, compatible: boolean, location: string): Tempo | null {
   if (raw === null) return null;
-  if (!compatible || typeof raw !== 'string') throw new CadenceError(location);
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    throw new CadenceError(location);
-  }
-  if (!isTempo(value)) throw new CadenceError(location);
+  const value = decode(raw)?.value;
+  if (!compatible || !isTempo(value)) throw new CadenceError(location);
   return value;
 }
 
@@ -731,30 +714,39 @@ export function loadWorkout() {
       blockedSession = error.message;
       blockedPlanId = (await db.getFirstAsync<{ planId: number }>('SELECT planId FROM session WHERE endedAt IS NULL'))?.planId;
     }
-    return { ...await readLibrary(db), session, blockedSession, blockedPlanId, activity };
+    return { ...await readLibrary(db), session, blockedSession, blockedPlanId, activity, legacyWarning };
   });
 }
 
-type SavedPlanDraft = { draft: PlanDraft; objectiveId?: number };
-
-function checkDraftTempo(draft: PlanDraft) {
-  for (const [index, block] of draft.blocks.entries()) {
-    const items = block.kind === 'exercise' ? [block.exercise] : block.exercises;
-    for (const item of items) {
-      if (!('tempo' in item) || item.tempo == null) continue;
-      if (block.kind === 'circuit' || block.exercise.drops?.length || block.exercise.restPause || !isTempoDraft(item.tempo)) {
-        throw new CadenceError(`“${draft.name}”, bloco ${index + 1} · ${item.name} no rascunho`);
-      }
-    }
+// B01 checks the envelope in SQL. An unknown nested format must also keep the template.
+async function draftsCompatible(db: SQLiteDatabase) {
+  const rows = await db.getAllAsync<{ content: unknown }>('SELECT content FROM plan_draft');
+  try {
+    return rows.every(row => isSavedDraft(decode(row.content)?.value));
+  } catch (error) {
+    if (error instanceof CadenceError || error instanceof WorkoutRuleError) return false;
+    throw error;
   }
+}
+
+function checkedDraft(value: unknown) {
+  if (!isSavedDraft(value)) throw new WorkoutRuleError('O rascunho da ficha tem dados incompatíveis. O original foi preservado.');
+  return value;
+}
+
+async function readDraft(db: SQLiteDatabase, scope: string) {
+  const row = await db.getFirstAsync<{ content: unknown }>('SELECT content FROM plan_draft WHERE scope = ?', scope);
+  if (!row) return;
+  const parsed = decode(row.content);
+  if (!parsed) throw new WorkoutRuleError('Não foi possível ler o rascunho da ficha. O original foi preservado.');
+  return checkedDraft(parsed.value);
 }
 
 export function loadPlanDraft(scope: string) {
   return access(async (db) => {
-    const row = await db.getFirstAsync<{ content: string }>('SELECT content FROM plan_draft WHERE scope = ?', scope);
-    if (!row) return undefined;
-    const { draft, objectiveId } = JSON.parse(row.content) as SavedPlanDraft;
-    checkDraftTempo(draft);
+    const saved = await readDraft(db, scope);
+    if (!saved) return undefined;
+    const { draft, objectiveId } = saved;
     if (objectiveId === undefined) return draft;
     const objective = await db.getFirstAsync<{ name: string }>('SELECT name FROM objective WHERE id = ?', objectiveId);
     return { ...draft, objective: objective?.name ?? draft.objective };
@@ -763,7 +755,8 @@ export function loadPlanDraft(scope: string) {
 
 export function savePlanDraft(scope: string, content: SavedPlanDraft) {
   return access(async (db) => {
-    checkDraftTempo(content.draft);
+    await readDraft(db, scope);
+    checkedDraft(content);
     await db.runAsync(`INSERT INTO plan_draft (scope, content) VALUES (?, ?)
       ON CONFLICT(scope) DO UPDATE SET content = excluded.content`, scope, JSON.stringify(content));
   }, true);
@@ -771,6 +764,7 @@ export function savePlanDraft(scope: string, content: SavedPlanDraft) {
 
 export function discardPlanDraft(scope: string) {
   return access(async (db) => {
+    await readDraft(db, scope);
     await db.runAsync('DELETE FROM plan_draft WHERE scope = ?', scope);
   }, true);
 }
@@ -802,10 +796,8 @@ export function assignPlan(planId: number, objectiveId: number | null) {
       objectiveId, position, planId);
     // Keep pending exercise edits when the user changes the folder outside the editor.
     const scope = `plan:${planId}`;
-    const row = await db.getFirstAsync<{ content: string }>('SELECT content FROM plan_draft WHERE scope = ?', scope);
-    if (row) {
-      const saved: SavedPlanDraft = JSON.parse(row.content);
-      checkDraftTempo(saved.draft);
+    const saved = await readDraft(db, scope);
+    if (saved) {
       saved.objectiveId = objectiveId ?? undefined;
       saved.draft.objective = (await readObjectives(db)).find(item => item.id === objectiveId)?.name ?? '';
       await db.runAsync('UPDATE plan_draft SET content = ? WHERE scope = ?', JSON.stringify(saved), scope);
@@ -853,6 +845,7 @@ export function restorePlan(id: number) {
 export function deletePlan(id: number) {
   return access(async (db) => {
     await readPlans(db, id);
+    await readDraft(db, `plan:${id}`);
     await db.runAsync('DELETE FROM plan_draft WHERE scope = ?', `plan:${id}`);
     await db.runAsync('DELETE FROM plan_set WHERE planId = ?', id);
     await db.runAsync('DELETE FROM plan_exercise WHERE planId = ?', id);
@@ -892,7 +885,12 @@ export function saveObjective(id: number | undefined, input: string) {
 
 export function savePlan(id: number | undefined, draft: PlanDraft, draftScope?: string) {
   return access(async (db) => {
-    checkDraftTempo(draft);
+    checkedDraft({ draft });
+    if (id !== undefined && draftScope !== undefined && draftScope !== `plan:${id}`) {
+      throw new WorkoutRuleError('O rascunho não pertence a esta ficha.');
+    }
+    if (id !== undefined) await readDraft(db, `plan:${id}`);
+    else if (draftScope !== undefined) await readDraft(db, draftScope);
     const error = validatePlan(draft);
     if (error) throw new WorkoutRuleError(error);
 
@@ -977,7 +975,7 @@ function planStructure({ exercises, circuits }: Plan) {
       : value);
 }
 
-async function readReview(db: SQLiteDatabase, id: number) {
+async function readReview(db: SQLiteDatabase, id: number, reportInvalid = false) {
   const row = await db.getFirstAsync<{ snapshot: string; stale: number; active: number | null; hasDraft: number }>(`
     SELECT b.snapshot, b.stale, p.id AS active,
       EXISTS (SELECT 1 FROM plan_draft WHERE scope = 'plan:' || b.planId) AS hasDraft
@@ -988,19 +986,16 @@ async function readReview(db: SQLiteDatabase, id: number) {
   if (!row) return null;
   const session = await readSession(db, id);
   if (!session) return null;
-  let base: Baseline;
-  try {
-    base = JSON.parse(row.snapshot);
-  } catch {
+  const parsed = decode(row.snapshot);
+  if (!parsed || !isBaseline(parsed.value, id)) {
+    if (reportInvalid) throw new WorkoutRuleError(parsed
+      ? 'A referência original da ficha tem dados incompatíveis. O treino está salvo.'
+      : 'Não foi possível ler a referência da ficha. O treino está salvo.');
     return null;
   }
-  if (!Array.isArray(base?.plan?.exercises) || !Array.isArray(base.plan.circuits)) return null;
-  for (const e of base.plan.exercises) {
-    if (e.tempo !== null && (!isTempo(e.tempo) || e.drops.length || e.restPause || circuitFor(base.plan.circuits, e.position))) {
-      throw new CadenceError(`“${base.plan.name}”, exercício ${e.position + 1} · ${e.name} na referência do treino #${id}`);
-    }
-  }
+  const base = parsed.value;
   const diff = comparePlan(base, session);
+  if (!diff && reportInvalid) throw new WorkoutRuleError('A referência não corresponde ao treino salvo.');
   if (!diff?.changes.length) return null;
   let conflict = !!row.stale || row.active === null || !!row.hasDraft;
   if (!conflict) {
@@ -1012,8 +1007,8 @@ async function readReview(db: SQLiteDatabase, id: number) {
   return { diff, conflict, hasDraft: !!row.hasDraft };
 }
 
-export function reviewPlan(id: number) {
-  return access(db => readReview(db, id));
+export function reviewPlan(id: number, reportInvalid = false) {
+  return access(db => readReview(db, id, reportInvalid));
 }
 
 export function updateFromWorkout(id: number, selection: Selection) {

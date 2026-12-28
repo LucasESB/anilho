@@ -77,6 +77,14 @@
 - Preserve formulários até confirmação, confirme saídas com perda de edição e mantenha avisos de cadência identificáveis. Se accept falhar após a gravação, recarregue o estado persistido. Não libere comandos com estado desatualizado. Não mostre mensagens do driver.
 - Execute node --test --test-name-pattern=A02 tests/skip.cjs e a suíte completa. Teste Voltar no Android, painéis, encerramento e retomada em modo avião conforme o acompanhamento A02 da auditoria 01.
 
+## Dados serializados (A03)
+
+- Em src/persisted.ts, trate a saída de decode como unknown. Diferencie ausência de linha ou chave, erro de sintaxe e formato incompatível. Nunca use asserção de tipo para aceitar dados externos.
+- Valide o rascunho completo com isSavedDraft. Preserve textos em edição, séries ocultas, circuitos em construção e campos opcionais. Releia o escopo com readDraft na transação antes de substituir, mover ou apagar. Preserve o modelo na migração 12 → 13 em caso de dúvida.
+- Valide a referência com isBaseline antes de comparePlan, inclusive na aplicação. Não reconstrua referências. Mantenha CadenceError e os avisos do resumo. Use WorkoutRuleError para falhas locais identificáveis.
+- Valide a sessão v1 inteira com isPrototype antes de importar. Aceite linhas esparsas do modelo original. Preserve a chave do AsyncStorage e recuse o lote se houver duplicatas, valores incompatíveis ou descanso sem conclusão correspondente.
+- Execute node --test --test-name-pattern=A03 tests/skip.cjs e a suíte completa. Confira também B01, B02 e A02, a saída dos avisos e a retomada offline em aparelho.
+
 ## Dados locais
 
 - `src/workout.ts` reúne tipos, validações e formatação. A interface usa kg e aceita vírgula ou ponto como separador decimal. O banco armazena a carga em gramas inteiros, com `null` para carga em branco.

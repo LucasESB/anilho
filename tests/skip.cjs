@@ -37,7 +37,7 @@ function storage(db, { prototypeData = null, stopAt, beforeCommit, afterCommit, 
     'expo-sqlite': { openDatabaseAsync: () => adapter },
     '@react-native-async-storage/async-storage': { getItem: () => prototypeData },
   };
-  for (const name of ['planEditor', 'planChanges']) {
+  for (const name of ['planEditor', 'planChanges', 'persisted']) {
     const source = readFileSync(require.resolve('../src/' + name + '.ts'), 'utf8');
     const code = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
     new Function('require', 'exports', code)(key => modules[key], modules['./' + name] = {});
@@ -58,6 +58,7 @@ for (const [version, scope, content, keep, edited] of [
   [12, 'plan:1', otherDraft, true],
   [12, 'new:1', otherDraft, true],
   [12, 'new:2', otherDraft.replace('"objectiveId":2', '"objectiveId":1'), true],
+  [12, 'new:2', otherDraft.replace('[]', '[null]'), true],
   [12, 'new:2', otherDraft, false],
   [11, 'new:2', otherDraft, true, true],
 ]) test(`B01 v${version} ${scope} ${content} ${edited ? 'editado' : ''}`, async t => {
@@ -954,4 +955,133 @@ test('A02 iniciar e cancelar a leitura posterior mantém a sessão disponível',
   assert.equal((await api.loadWorkout()).session.id, active.id);
   const previous = await api.loadPrevious(active.id);
   assert.ok(previous instanceof Map);
+});
+
+test('A03 rascunho inválido fica isolado e protegido inclusive após reabrir', async t => {
+  const { db, api } = await fixture(t);
+  await api.savePlanDraft('new', { draft: replacement });
+  const fresh = storage(db);
+  const e = replacement.blocks[0].exercise;
+  const saved = blocks => JSON.stringify({draft:{name:'',objective:'',blocks}});
+  const single = patch => saved([{kind:'exercise',exercise:{...e,...patch}}]);
+  for (const raw of ['{}','{','','null','[]','{"draft":{"name":"","objective":""}}',
+    single({count:'2'}), single({sets:[]}), single({guidance:'x'.repeat(501)}),
+    single({drops:[{kg:'',reps:'1'}],restPause:{seconds:'1',blocks:'1'}}),
+    saved([{kind:'circuit',rest:'',rounds:'',exercises:[null]}]),
+    saved([{kind:'circuit',rest:'',rounds:''}]), saved([null]), single({sets:[null]}),
+    single({sets:[{kg:0,reps:'1'}]}), single({drops:[{}]}), single({libraryId:1.2}),
+    single({restPause:{seconds:''}}), single({guidance:5}), single({id:''}),
+    JSON.stringify({draft:replacement,objectiveId:-1})]) {
+    db.prepare("INSERT OR REPLACE INTO plan_draft VALUES ('plan:1',?)").run(raw);
+    const before = snapshotB02(db);
+    for (const command of [()=>fresh.loadPlanDraft('plan:1'),()=>fresh.assignPlan(1,null),
+      ()=>fresh.savePlanDraft('plan:1',{draft:replacement}),()=>fresh.savePlan(1,replacement,'plan:1'),
+      ()=>fresh.deletePlan(1),()=>fresh.discardPlanDraft('plan:1')])
+      await assert.rejects(command(), /rascunho/i);
+    assert.deepEqual(snapshotB02(db),before);
+    assert.deepEqual(await fresh.loadPlanDraft('new'),replacement);
+  }
+});
+
+test('A03 referência com elemento incompatível não permite aplicação',async t=>{
+  const {db,api,id}=await finishedReorder(t);
+  const raw=db.prepare('SELECT snapshot FROM plan_baseline').get().snapshot;
+  for(const patch of [b=>b.plan.exercises[0]=null,b=>b.plan.circuits=[null],
+    b=>b.plan.circuits=[{position:0,size:3,rounds:2,rest:0}],
+    b=>b.plan.exercises[1].position=0,b=>b.plan.exercises[1].id='a',
+    b=>b.plan.exercises[0].sets=[null],b=>b.plan.exercises[0].drops=[{}],
+    b=>b.plan.exercises[0].restPause={seconds:1},b=>b.plan.exercises[0].rest=-1,
+    b=>b.plan.exercises[0].sets[0].grams=0.1,b=>b.setIds=[]]) {
+    const b=JSON.parse(raw);
+    patch(b);
+    db.prepare('UPDATE plan_baseline SET snapshot=?').run(JSON.stringify(b));
+    const before=snapshotB02(db);
+    assert.equal(await api.reviewPlan(id),null);
+    assert.equal(await api.updateFromWorkout(id,{keys:['order'],goals:{}}),null);
+    assert.deepEqual(snapshotB02(db),before);
+  }
+  assert.equal((await api.loadHistoryEntry(id)).exercises[0].id,'b');
+});
+
+const legacyRow={id:'x',exercise:0,number:1,kg:'0',reps:'7',done:true};
+test('A03 legado incompatível não importa parcialmente',async t=>{
+  for(const raw of ['{','','null','[]','{}',...[null,legacyRow,...[{kg:'-1'},{reps:'0'},{done:1},{exercise:4},{id:''}]
+    .map(p=>({...legacyRow,id:'y',number:2,...p}))].map(row=>JSON.stringify({startedAt:10,sets:[legacyRow,row]})),
+    JSON.stringify({startedAt:-1,sets:[legacyRow]}),
+    JSON.stringify({startedAt:10,sets:[legacyRow,{...legacyRow,id:'y'}]}),
+    JSON.stringify({startedAt:10,sets:[legacyRow],rest:{source:'x',pausedMs:5,endsAt:50}}),
+    JSON.stringify({startedAt:10,sets:[legacyRow],rest:{source:'z',pausedMs:5}})]) {
+    const db=new DatabaseSync(':memory:');
+    t.after(()=>db.close());
+    const data=await storage(db,{prototypeData:raw}).loadWorkout();
+    assert.equal(data.session,null);
+    assert.match(data.legacyWarning,/anterior/);
+    assert.equal(db.prepare('SELECT count(*) n FROM session').get().n,0);
+  }
+});
+
+test('A03 rascunho parcial, métodos e circuito sobrevivem à serialização e à mudança de objetivo',async t=>{
+  const {db,api}=await fixture(t);
+  const single = patch => ({kind:'exercise',exercise:{...replacement.blocks[0].exercise,...patch}});
+  const draft={name:'',objective:'',blocks:[
+    single({count:'',rest:'',sets:[{kg:'0,',reps:''}],guidance:'Banco\n2',restPause:{seconds:'',blocks:''}}),
+    single({drops:[{kg:'',reps:''}]}),
+    single({tempo:{descent:'',bottomPause:'',ascent:'',topPause:''}}),
+    {kind:'circuit',rounds:'',rest:'',exercises:[]},
+  ]};
+  await api.savePlanDraft('new:unassigned',{draft});
+  await api.savePlanDraft('plan:1',{draft});
+  const fresh=storage(db);
+  assert.deepEqual(await fresh.loadPlanDraft('new:unassigned'),draft);
+  db.exec("INSERT INTO objective(id,name,nameKey) VALUES(1,'Teste','teste')");
+  await fresh.assignPlan(1,1);
+  assert.deepEqual(await fresh.loadPlanDraft('plan:1'),{...draft,objective:'Teste'});
+  assert.equal(await fresh.loadPlanDraft('plan:2'),undefined);
+});
+
+test('A03 legado esparso, pausa, carga zero e ausente sobrevivem à reabertura',async t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  const prototypeData=JSON.stringify({startedAt:10,sets:[legacyRow,
+    {...legacyRow,id:'y',number:2,kg:'',done:false}],rest:{source:'x',pausedMs:1234}});
+  const data=await storage(db,{prototypeData}).loadWorkout();
+  assert.equal(data.legacyWarning,undefined);
+  const {session}=await storage(db,{prototypeData}).loadWorkout();
+  assert.equal(session.id,data.session.id);
+  assert.equal(session.sets[0].grams,0);
+  assert.equal(session.sets[1].grams,null);
+  assert.equal(session.sets[1].completedAt,null);
+  assert.equal(session.rest.pausedMs,1234);
+  assert.equal(db.prepare('SELECT count(*) n FROM session').get().n,1);
+});
+
+test('A03 revisão distingue ausência, falha de leitura e referência válida',async t=>{
+  const {db,api,id}=await finishedReorder(t);
+  assert.equal((await api.reviewPlan(id,true)).conflict,false);
+  for(const raw of ['','{','null','[]','{}']){
+    db.prepare('UPDATE plan_baseline SET snapshot=?').run(raw);
+    await assert.rejects(api.reviewPlan(id,true),/referência/);
+    assert.equal(await api.updateFromWorkout(id,{keys:['order'],goals:{}}),null);
+  }
+  db.exec('DELETE FROM plan_baseline');
+  assert.equal(await api.reviewPlan(id,true),null);
+});
+
+test('A03 falha ao importar reverte o lote e permite retomar da fonte intacta',async t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  const prototypeData=JSON.stringify({startedAt:100,sets:[legacyRow,
+    {...legacyRow,id:'z',number:3,kg:'2,5'}],rest:{source:'z',endsAt:Date.now()+60000}});
+  let fail=true;
+  const api=storage(db,{prototypeData,beforeCommit(){
+    if(fail) throw Error('interrupção');
+  }});
+  await assert.rejects(api.loadWorkout(),/interrupção/);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='session'").get().n,0);
+  fail=false;
+  const {session}=await api.loadWorkout();
+  assert.equal(session.sets[2].grams,2500);
+  assert.equal(session.rest.source,session.sets[2].id);
+  assert.equal(session.rest.endsAt,JSON.parse(prototypeData).rest.endsAt);
 });

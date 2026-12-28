@@ -226,7 +226,10 @@ function WorkoutApp() {
   };
 
   useEffect(() => {
-    run('open', loadWorkout, hydrate);
+    run('open', loadWorkout, data => {
+      hydrate(data);
+      if (data.legacyWarning) Alert.alert('Importação indisponível', data.legacyWarning);
+    });
     return () => operations.reset();
   }, []);
 
@@ -2520,7 +2523,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
   useEffect(() => {
     let mounted = true;
     void AsyncStorage.getItem(stepKey).then(value => {
-      if (mounted && loadSteps.some(option => option.value === Number(value))) {
+      if (mounted && loadSteps.some(option => String(option.value) === value)) {
         setSteps(current => ({ [stepKey]: Number(value), ...current }));
       }
     }).catch(() => {});
