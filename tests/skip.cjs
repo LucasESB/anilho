@@ -12,7 +12,7 @@ function downgrade20(db) {
   db.exec('DROP TABLE plan_baseline; PRAGMA user_version=20');
 }
 
-function storage(db) {
+function storage(db, { prototypeData = null, stopAt } = {}) {
   const adapter = {
     execAsync: sql => db.exec(sql),
     runAsync(sql, ...args) {
@@ -22,6 +22,8 @@ function storage(db) {
     getFirstAsync: (sql, ...args) => db.prepare(sql).get(...args) ?? null,
     getAllAsync: (sql, ...args) => db.prepare(sql).all(...args),
     async withTransactionAsync(task) {
+      if (stopAt && db.prepare('PRAGMA user_version').get().user_version === stopAt)
+        throw new Error('fixture ready');
       db.exec('BEGIN');
       try { await task(); db.exec('COMMIT'); }
       catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -31,7 +33,7 @@ function storage(db) {
   const modules = {
     './workout': workout,
     'expo-sqlite': { openDatabaseAsync: () => adapter },
-    '@react-native-async-storage/async-storage': { getItem: () => null },
+    '@react-native-async-storage/async-storage': { getItem: () => prototypeData },
   };
   for (const name of ['planEditor', 'planChanges']) {
     const source = readFileSync(require.resolve('../src/' + name + '.ts'), 'utf8');
@@ -44,6 +46,49 @@ function storage(db) {
   new Function('require', 'exports', code)(name => modules[name], api);
   return api;
 }
+
+const otherDraft = JSON.stringify({ draft: { name: 'B', objective: 'Outro', blocks: [] }, objectiveId: 2 });
+for (const [version, scope, content, keep, edited] of [
+  [12, 'new:2', '{', true],
+  [11, 'new:2', '{"draft":', true],
+  [12, 'new:2', '[]', true],
+  [12, 'new:2', '{"objectiveId":2}', true],
+  [12, 'plan:1', otherDraft, true],
+  [12, 'new:1', otherDraft, true],
+  [12, 'new:2', otherDraft.replace('"objectiveId":2', '"objectiveId":1'), true],
+  [12, 'new:2', otherDraft, false],
+  [11, 'new:2', otherDraft, true, true],
+]) test(`B01 v${version} ${scope} ${content} ${edited ? 'editado' : ''}`, async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const prototypeData = JSON.stringify({
+    startedAt: 1000, sets: [{ id: 's', exercise: 0, number: 1, done: true, kg: '40', reps: '7' }],
+    rest: { source: 's', pausedMs: 30000 },
+  });
+  await assert.rejects(storage(db, { prototypeData, stopAt: version }).loadWorkout(), /fixture ready/);
+  db.prepare('INSERT INTO plan_draft VALUES (?, ?)').run(scope, content);
+  if (edited) db.exec("UPDATE plan SET name = 'Editado'");
+  const rows = sql => db.prepare(sql).all();
+  const snapshot = () => [
+    rows('SELECT id, name, nameKey FROM objective'),
+    rows('SELECT id, name, objectiveId FROM plan'),
+    rows('SELECT planId, position, id, name, detail, rest FROM plan_exercise ORDER BY position'),
+    rows('SELECT * FROM plan_set ORDER BY 1,2,3'),
+  ];
+  const before = snapshot();
+  assert.deepEqual(before.map(group => group.length), [1, 1, 3, 9]);
+  const draft = () => rows('SELECT scope, hex(content) FROM plan_draft');
+  const bytes = draft();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { session } = await storage(db).loadWorkout();
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 21);
+    assert.equal(session.rest.pausedMs, 30000);
+    assert.equal(session.sets.length, 9);
+    assert.deepEqual(snapshot(), keep ? before : [[], [], [], []]);
+    assert.deepEqual(draft(), bytes);
+    assert.deepEqual(rows('PRAGMA foreign_key_check'), []);
+  }
+});
 
 async function fixture(t) {
   const db = new DatabaseSync(':memory:');

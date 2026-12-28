@@ -224,7 +224,20 @@ async function open() {
           SELECT 1 FROM plan p JOIN objective o ON o.id = p.objectiveId
           WHERE p.id = 1 AND p.name = 'Treino A' AND p.division = 'Membros superiores'
             AND p.objective = 'Hipertrofia' AND o.id = 1 AND o.name = 'Hipertrofia'
-            AND NOT EXISTS (SELECT 1 FROM plan_draft WHERE scope = 'plan:1')
+            -- Decide before deleting any rows. Unknown drafts may still refer to the template.
+            AND NOT EXISTS (
+              SELECT 1 FROM plan_draft
+              WHERE CASE
+                WHEN scope IN ('plan:1', 'new:1') THEN 1
+                WHEN json_valid(content) = 1 THEN CASE
+                  WHEN json_type(content, '$.draft.name') = 'text'
+                    AND json_type(content, '$.draft.objective') = 'text'
+                    AND json_type(content, '$.draft.blocks') = 'array'
+                    AND json_type(content, '$.objectiveId') = 'integer'
+                    AND json_extract(content, '$.objectiveId') > 1 THEN 0
+                  ELSE 1 END
+                ELSE 1 END
+            )
             AND NOT EXISTS (SELECT 1 FROM plan_circuit WHERE planId = 1)
             AND NOT EXISTS (SELECT 1 FROM plan_drop WHERE planId = 1)
             AND (SELECT COUNT(*) FROM plan_exercise WHERE planId = 1) = 3
@@ -239,8 +252,7 @@ async function open() {
           DELETE FROM plan_exercise WHERE planId = 1;
           DELETE FROM plan WHERE id = 1;
           DELETE FROM objective WHERE id = 1
-            AND NOT EXISTS (SELECT 1 FROM plan WHERE objectiveId = 1)
-            AND NOT EXISTS (SELECT 1 FROM plan_draft WHERE scope = 'new:1' OR json_extract(content, '$.objectiveId') = 1);
+            AND NOT EXISTS (SELECT 1 FROM plan WHERE objectiveId = 1);
         `);
         await db.execAsync('PRAGMA user_version = 13');
       });
