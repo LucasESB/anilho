@@ -6,38 +6,51 @@ import SkipForward from 'lucide-react-native/icons/skip-forward';
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import { Touch, Button, Copy } from './ui';
 import { colors, fonts, radius, size, space, type } from './theme';
-import { formatTime, remainingMs, type Rest } from './workout';
+import { formatTime, type Rest } from './workout';
+import { restClockValue, watchRestDeadline } from './restClock';
 import type { RestAction } from './storage';
 
-export function useRestRemaining(rest: Rest | null) {
-  const [time, setTime] = useState(Date.now);
+function useRestClock(rest: Rest | null, seconds: boolean) {
+  const deadline = rest && 'endsAt' in rest ? rest.endsAt : undefined;
+  const [reading, setReading] = useState<{ deadline: number; value: number }>();
 
   useEffect(() => {
-    setTime(Date.now());
-    if (!rest || 'pausedMs' in rest || rest.endsAt <= Date.now()) return;
-    const tick = () => {
-      const now = Date.now();
-      setTime(now);
-      if (now >= rest.endsAt) clearInterval(interval);
-    };
-    const interval = setInterval(tick, 250);
-    const subscription = AppState.addEventListener('change', tick);
+    if (deadline === undefined) return;
+    const clock = watchRestDeadline(deadline, seconds, value => {
+      setReading(previous => previous?.deadline === deadline && previous.value === value ? previous : { deadline, value });
+    });
+    clock.sync(AppState.currentState === 'active' || AppState.currentState == null);
+    const subscription = AppState.addEventListener('change', state => clock.sync(state === 'active'));
     return () => {
-      clearInterval(interval);
+      clock.stop();
       subscription.remove();
     };
-  }, [rest]);
+  }, [deadline, seconds]);
 
-  return rest ? remainingMs(rest, time) : 0;
+  if (!rest) return 0;
+  if ('pausedMs' in rest) return seconds ? Math.ceil(rest.pausedMs / 1000) : Number(rest.pausedMs > 0);
+  return reading?.deadline === rest.endsAt ? reading.value : restClockValue(rest.endsAt, seconds);
 }
 
-export function RestTimer({ rest, ms, preview, busy, onAction }: {
-  rest: Rest; ms: number; preview: string; busy: boolean; onAction: (action: RestAction) => void;
+export function useRestRunning(rest: Rest | null) {
+  return useRestClock(rest, false) > 0;
+}
+
+export function RestCountdown({ rest }: { rest: Rest }) {
+  const seconds = useRestClock(rest, true);
+  if (!seconds) return null;
+  return <Copy style={styles.countdown}>
+    {rest.short ? 'Pausa curta' : 'Descanso'} · {formatTime(seconds)}
+  </Copy>;
+}
+
+export function RestTimer({ rest, preview, busy, onAction }: {
+  rest: Rest; preview: string; busy: boolean; onAction: (action: RestAction) => void;
 }) {
   const { width, fontScale } = useWindowDimensions();
   const narrow = width / fontScale < 305;
   const paused = 'pausedMs' in rest;
-  const seconds = Math.ceil(ms / 1000);
+  const seconds = useRestClock(rest, true);
   const finished = seconds === 0;
   const [expanded, setExpanded] = useState(false);
   if (finished) return <Copy style={[type.label, { color: colors.success }]}>
@@ -77,6 +90,7 @@ const styles = StyleSheet.create({
   line: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, alignItems: 'center', justifyContent: 'space-between' },
   label: { minHeight: size.touch, minWidth: size.touch, flexShrink: 1, alignItems: 'center', flexDirection: 'row', gap: space.xs },
   clock: { flexShrink: 1 },
+  countdown: { color: colors.blueLight, fontFamily: fonts.label },
   inline: { flexDirection: 'row', alignItems: 'center', gap: space.sm, flexWrap: 'wrap' },
   large: type.largeMetric,
   up: { transform: [{ rotate: '180deg' }] },

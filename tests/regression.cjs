@@ -7,6 +7,10 @@ const { tmpdir } = require('node:os');
 const { storage } = require('./sqlite.cjs');
 const workout = require('../src/workout.ts');
 const { calendarFrequency, dayStart, periodTotals } = require('../src/progress.ts');
+const { watchRestDeadline } = require('../src/restClock.ts');
+const { DraftWrites } = require('../src/draftWrites.ts');
+const { reorderWindow } = require('../src/reorderWindow.ts');
+const { Operations } = require('../src/operations.ts');
 
 function file(t) {
   // Keep rest deadlines independent of machine speed and pauses in the runner.
@@ -343,15 +347,254 @@ test('C04 aviso, resumo e histórico concordam com relógio regressivo ou empata
     const summary = await api.finishWorkout(session.id, 'partial');
     assert.equal(summary.endedAt, time);
     assert.equal(summary.records.length, Number(record));
-    expected.set(session.id, Number(record));
+    expected.set(session.id, summary.records);
   }
   const reopened = f.open();
   for (const report of await reopened.listHistory()) {
-    assert.equal(report.records.length, expected.get(report.id));
+    assert.deepEqual(report.records, expected.get(report.id));
   }
   const stats = await reopened.loadStatistics({start:initial - 60000, end:initial});
   assert.equal(stats.reports.reduce((sum, report) => sum + report.records.length, 0), 2);
   f.check();
+});
+
+test('D03 recorde exige marca finalizada e supera a melhor série da sessão atual', async t => {
+  const { api } = await setup(t);
+  const first = await api.startWorkout(1);
+  assert.equal((await api.saveSet(first.id, first.sets[0].id, input('0'), true)).personalRecord, false);
+  await api.finishWorkout(first.id, 'partial');
+  await api.savePlan(undefined, plan('B', [single(1, {}, 3)]));
+  const active = await api.startWorkout(2);
+  for (const [index, kg, reps, expected] of [
+    [0, '5', '8', true],
+    [1, '4', '15', false],
+    [2, '5', '9', true],
+  ]) {
+    const saved = await api.saveSet(active.id, active.sets[index].id, input(kg, reps), true);
+    assert.equal(saved.personalRecord, expected);
+  }
+  assert.deepEqual((await api.finishWorkout(active.id, 'complete')).records.map(mark => [mark.grams, mark.reps]), [[5000, 9]]);
+});
+
+test('D02 troca recupera apenas a referência antiga do substituto após perder confirmação', async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(undefined, plan('B', [single(3)]));
+  const old = await api.startWorkout(2);
+  await api.saveExerciseNote(old.id, old.exercises[0].id, 3, 'Referência antiga');
+  await api.saveSet(old.id, old.sets[0].id, input('6'), true);
+  await api.finishWorkout(old.id, 'complete');
+  for (let i = 0; i < 33; i++) {
+    t.mock.timers.tick(1000);
+    const entry = await api.startWorkout(1);
+    await api.saveSet(entry.id, entry.sets[1].id, input('7'), true);
+    await api.finishWorkout(entry.id, 'partial');
+  }
+  const active = await api.startWorkout(1);
+  const reference = (await api.loadPrevious(active.id)).get(2);
+  let loseConfirmation = true;
+  const reopened = f.open({ afterCommit() {
+    if (!loseConfirmation) return;
+    loseConfirmation = false;
+    throw new Error('confirmação perdida');
+  } });
+  const result = await reopened.replaceExercise(active.id, 0, 3);
+  assert.deepEqual([...result.previous], [[3, { grams: 6000, reps: 8, note: 'Referência antiga' }]]);
+  assert.deepEqual(await reopened.loadPrevious(active.id), new Map([[2, reference], ...result.previous]));
+  assert.equal(result.session.exercises[0].libraryId, 3);
+  f.check();
+});
+
+test('D04 resumo preserva a comparação da ficha e o recorde entre fichas', async t => {
+  const { api } = await setup(t);
+  await api.savePlan(undefined, plan('B', [single(1)]));
+  for (const [planId, kg] of [[1, '5'], [2, '10']]) {
+    const session = await api.startWorkout(planId);
+    await api.saveSet(session.id, session.sets[0].id, input(kg), true);
+    await api.finishWorkout(session.id, 'partial');
+    t.mock.timers.tick(1000);
+  }
+  const current = await api.startWorkout(1);
+  const saved = await api.saveSet(current.id, current.sets[0].id, input('7'), true);
+  assert.equal(saved.personalRecord, false);
+  const { objectives, last, ...summary } = await api.finishWorkout(current.id, 'partial');
+  assert.deepEqual(summary.increases, [{ name: 'E1', grams: 2000 }]);
+  assert.deepEqual(summary.records, []);
+  assert.equal(summary.previous.id, 1);
+  assert.deepEqual(summary, (await api.listHistory()).find(report => report.id === current.id));
+});
+
+test('D01 páginas, calendário e período preservam a ordem e o contexto dos recordes', async t => {
+  const { api } = await setup(t);
+  const initial = Date.now();
+  for (const [offset, kg] of [[0, '5'], [2000, '7'], [1000, '8'], [1000, '8'], [3000, null]]) {
+    t.mock.timers.setTime(initial + offset);
+    const session = await api.startWorkout(1);
+    if (kg === null) {
+      await api.setExerciseSkipped(session.id, 0, true);
+    } else {
+      await api.saveSet(session.id, session.sets[0].id, input(kg), true);
+    }
+    await api.finishWorkout(session.id, 'partial');
+  }
+  const full = await api.listHistory();
+  const index = await api.listHistoryIndex();
+  assert.deepEqual(index.map(row => row.id), [5, 2, 4, 3, 1]);
+  assert.deepEqual(index.map(row => row.registered), [0, 1, 1, 1, 1]);
+  assert.deepEqual(await api.loadHistoryPage(index.slice(2, 4).map(row => row.id)),
+    full.slice(2, 4).map(({ previous, increases, ...entry }) => entry));
+  const detail = await api.loadHistoryDetail(2);
+  assert.deepEqual(detail.entry, full.find(entry => entry.id === 2));
+  const { reports } = await api.loadStatistics({ start: initial + 1000, end: initial + 2000 });
+  assert.deepEqual(reports, full.slice(2, 4).map(({ previous, increases, ...entry }) => entry));
+  assert.deepEqual(reports.map(entry => entry.records.length), [0, 1]);
+});
+
+test('D05 carga inicial recupera a sessão e adia métricas e fichas arquivadas', async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(undefined, plan('Arquivada', [single(3)]));
+  await api.archivePlan(2);
+  f.db.exec("UPDATE plan_exercise SET tempo='{}' WHERE planId=2");
+  const first = await api.startWorkout(1);
+  for (const set of first.sets) await api.saveSet(first.id, set.id, input(), true);
+  t.mock.timers.tick(60000);
+  await api.finishWorkout(first.id, 'complete');
+  const active = await api.startWorkout(1);
+  await api.saveSet(active.id, active.sets[0].id, input(), true);
+  const reopened = f.open();
+  const startup = await reopened.loadWorkoutStart();
+  const full = await reopened.loadWorkout();
+  assert.deepEqual(startup.session, full.session);
+  assert.ok(startup.session.rest);
+  assert.deepEqual(startup.plans, full.plans);
+  assert.deepEqual(startup.activity.map(({ planId, lastAt }) => ({ planId, lastAt })),
+    full.activity.map(({ planId, lastAt }) => ({ planId, lastAt })));
+  assert.deepEqual(startup.blockedPlans, []);
+  assert.match((await reopened.loadArchivedPlans()).blockedPlans[0], /Arquivada/);
+  assert.deepEqual(await reopened.loadPlanActivity(), full.activity);
+  assert.equal(full.activity[0].duration, 60000);
+});
+
+test('D08 relógio visual muda no segundo e o treino só recebe a transição de fim', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const visual = [];
+  const status = [];
+  const display = watchRestDeadline(12500, true, value => visual.push(value));
+  const screen = watchRestDeadline(12500, false, value => status.push(value));
+  display.sync(true);
+  screen.sync(true);
+  t.mock.timers.tick(499);
+  assert.deepEqual(visual, [3]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(visual, [3, 2]);
+  assert.deepEqual(status, [1]);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(visual, [3, 2, 1]);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(visual, [3, 2, 1, 0]);
+  assert.deepEqual(status, [1, 0]);
+});
+
+test('D08 suspensão cancela ticks e o retorno consulta o prazo absoluto', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const visual = [];
+  const clock = watchRestDeadline(14500, true, value => visual.push(value));
+  clock.sync(true);
+  t.mock.timers.tick(500);
+  clock.sync(false);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(visual, [5, 4, 4]);
+  clock.sync(true);
+  assert.equal(visual.at(-1), 2);
+  clock.sync(false);
+  t.mock.timers.tick(3000);
+  assert.equal(visual.at(-1), 2);
+  clock.sync(true);
+  assert.equal(visual.at(-1), 0);
+  clock.stop();
+  t.mock.timers.tick(5000);
+  assert.equal(visual.length, 6);
+});
+
+test('D09 rascunho conserva a última versão e aguarda a confirmação antes de sair', async t => {
+  const { api } = await setup(t);
+  const writes = new DraftWrites();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const persisted = [];
+  const edit = name => writes.submit(async () => {
+    if (name === 'primeira') await gate;
+    await api.savePlanDraft('new:test', { draft: plan(name) });
+    persisted.push(name);
+  });
+  const done = edit('primeira');
+  void edit('intermediária');
+  void edit('última');
+  assert.equal(writes.wait(), done);
+  release();
+  assert.equal(await done, true);
+  assert.deepEqual(persisted, ['primeira', 'última']);
+  assert.equal((await api.loadPlanDraft('new:test')).name, 'última');
+  assert.equal(await writes.submit(async () => { throw Error('falha'); }), false);
+  assert.equal(await writes.wait(), false);
+  assert.equal((await api.loadPlanDraft('new:test')).name, 'última');
+  await api.discardPlanDraft('new:test');
+  assert.equal(await api.loadPlanDraft('new:test'), undefined);
+});
+
+test('D10 cancelamento de leitura enfileirada nem abre o banco e libera a próxima operação', async t => {
+  const f = file(t);
+  const api = f.open();
+  const operations = new Operations();
+  const unexpected = () => assert.fail('Operação cancelada reapareceu');
+  const read = operations.run('read', api.listHistoryIndex, unexpected, () => {}, unexpected, unexpected);
+  assert.equal(operations.cancelRead(), true);
+  await read;
+  assert.equal(f.rows('PRAGMA user_version')[0].user_version, 0);
+  await api.loadWorkout();
+  assert.deepEqual(await api.listHistoryIndex(), []);
+  f.check();
+});
+
+test('D11 finalização só elimina referências válidas sem revisão', async t => {
+  let { api, f } = await setup(t);
+  const first = await api.startWorkout(1);
+  await api.saveSet(first.id, first.sets[0].id, input('7'), true);
+  api = f.open({ afterCommit() { throw Error('confirmação perdida'); } });
+  assert.equal((await api.finishWorkout(first.id, 'partial')).id, first.id);
+  assert.equal(await api.reviewPlan(first.id, true), null);
+  assert.deepEqual(f.rows('SELECT sessionId FROM plan_baseline'), []);
+  assert.equal((await api.loadHistoryEntry(first.id)).sets[0].grams, 7000);
+
+  const bad = await api.startWorkout(1);
+  await api.saveSet(bad.id, bad.sets[0].id, input(), true);
+  f.db.prepare('UPDATE plan_baseline SET snapshot=? WHERE sessionId=?').run('{', bad.id);
+  await api.finishWorkout(bad.id, 'partial');
+  await assert.rejects(api.reviewPlan(bad.id, true), /referência/i);
+
+  const changed = await api.startWorkout(1);
+  await api.reorderExercises(changed.id, changed.exercises.map(item => item.id).reverse());
+  await api.saveSet(changed.id, changed.sets[0].id, input(), true);
+  f.db.prepare('UPDATE plan_baseline SET stale=1 WHERE sessionId=?').run(changed.id);
+  await api.finishWorkout(changed.id, 'partial');
+  assert.equal((await api.reviewPlan(changed.id, true)).conflict, true);
+  assert.deepEqual(f.rows('SELECT sessionId FROM plan_baseline ORDER BY sessionId').map(row => row.sessionId), [bad.id, changed.id]);
+  f.check();
+});
+
+test('D12 busca indexada conserva busca sem acentos e prioridade do grupo', () => {
+  const items = [
+    { id: 1, name: 'Extensão A', muscleGroup: 'back' },
+    { id: 2, name: 'Extensão B', muscleGroup: 'chest' },
+    { id: 3, name: 'Extensão C', muscleGroup: 'chest' },
+    { id: 4, name: 'Remada', muscleGroup: 'back' },
+  ];
+  const catalog = workout.indexExerciseCatalog(items);
+  const query = workout.exerciseNameKey('Extensao');
+  assert.deepEqual(workout.findExercises(catalog, query, 3).map(item => item.id), [2, 1]);
+  assert.deepEqual(workout.findExercises(catalog, query).map(item => item.id), [1, 2, 3]);
+  assert.equal(catalog.byId.get(4), items[3]);
+  assert.deepEqual(reorderWindow(5000, 96, 240000, 640), { start: 2498, end: 2509 });
+  assert.deepEqual(reorderWindow(2, 96, 0, 640), { start: 0, end: 2 });
 });
 
 for (const allSkipped of [false, true]) {
@@ -393,7 +636,8 @@ test('C05 permite descartar sessão vazia sem exercícios pulados', async t => {
   f.check();
 });
 
-test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e pausado', () => {
+test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e pausado', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const ts = require('typescript');
   const source = readFileSync(require.resolve('../src/RestTimer.tsx'), 'utf8');
   const code = ts.transpile(source, {module:ts.ModuleKind.CommonJS, jsx:ts.JsxEmit.ReactJSX});
@@ -406,14 +650,16 @@ test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e p
       StyleSheet:{create:styles => styles}, useWindowDimensions:() => ({width:390,fontScale:1}), View:'View',
     };
     if (name === './workout') return workout;
+    if (name === './restClock') return require('../src/restClock.ts');
     if (name === './ui') return {Copy:'Copy', Touch:'Touch', Button:'Button'};
     if (name === './theme') return Object.fromEntries(
       ['colors','fonts','radius','size','space','type'].map(key => [key, {}]));
     return {default:name};
   });
-  const label = (rest, now) => JSON.stringify(exports.RestTimer({
-    rest, ms:workout.remainingMs(rest, now), preview:'', busy:false,
-  }));
+  const label = (rest, now) => {
+    t.mock.timers.setTime(now);
+    return JSON.stringify(exports.RestTimer({ rest, preview: '', busy: false }));
+  };
   assert.match(label({source:1, endsAt:61000}, 1000), /Descanso, 01:00/);
   assert.match(label({source:1, pausedMs:31000}, 90000), /Pausado, 00:31/);
   assert.match(label({source:1, endsAt:61000}, 90000), /Descanso concluído.*00:00/);
@@ -522,7 +768,10 @@ test('N CA-21 rollback em remoção e desfazer, confirmação perdida',async t=>
   await api.saveSet(id,target,input('0'),false);
   const {session}=await api.saveSet(id,sets[2].id,input(),true);
   let fail=/UPDATE session_set SET number/;
-  const options={beforeRun(sql){if(fail?.test(sql)) throw Error('N rollback');}};
+  let shifts = 0;
+  const options={beforeRun(sql){
+    if (fail?.test(sql) && (!sql.includes('SET number') || ++shifts === 2)) throw Error('N rollback');
+  }};
   api=f.open(options);
   await assert.rejects(api.removeSet(id,target),/N rollback/);
   api=f.open(options);

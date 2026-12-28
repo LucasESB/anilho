@@ -5,7 +5,7 @@ import ChevronLeft from 'lucide-react-native/icons/chevron-left';
 import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import { Touch, Button, Copy, Heading } from './ui';
 import { colors, fonts, radius, size, space, type } from './theme';
-import type { WorkoutReport } from './storage';
+import type { WorkoutListReport, WorkoutReport } from './storage';
 import { formatKg, formatSet, type WorkoutPeriod } from './workout';
 import { calendarFrequency, dayStart, durationText, periodTotals, volumeText, weeklyTotals } from './progress';
 
@@ -70,7 +70,7 @@ export function SessionSummary({ entry }: { entry: WorkoutReport }) {
 }
 
 export function FrequencyCalendar({ entries, month, selected, onMonth, onSelect }: {
-  entries: WorkoutReport[]; month: number; selected?: number;
+  entries: Pick<WorkoutListReport, 'endedAt' | 'registered'>[]; month: number; selected?: number;
   onMonth: (month: number) => void; onSelect: (day?: number) => void;
 }) {
   const { width, fontScale } = useWindowDimensions();
@@ -124,7 +124,7 @@ export function FrequencyCalendar({ entries, month, selected, onMonth, onSelect 
 }
 
 export function PeriodOverview({ entries, bounds, onOpen }: {
-  entries: WorkoutReport[]; bounds?: WorkoutPeriod; onOpen: (entry: WorkoutReport) => void;
+  entries: WorkoutListReport[]; bounds?: WorkoutPeriod; onOpen: (entry: WorkoutListReport) => void;
 }) {
   const [metric, setMetric] = useState<'days' | 'volume'>('days');
   const [selected, setSelected] = useState<number>();

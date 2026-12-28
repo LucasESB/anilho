@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState, type ComponentRef } from 'react';
-import { ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { useMemo, useState } from 'react';
+import { FlatList, StyleSheet, View, useWindowDimensions } from 'react-native';
 import Svg, { Line, Polyline } from 'react-native-svg';
 import type { ExerciseHistoryEntry } from './storage';
 import { colors, fonts, size, space, type } from './theme';
@@ -39,16 +39,17 @@ export function ExerciseHistoryChart({ entries, formatDate }: {
   const points = useMemo(() => historyPoints(entries, metric), [entries, metric]);
   const [selectedId, setSelectedId] = useState<number>();
   const [viewportWidth, setViewportWidth] = useState(0);
-  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const selected = points.find(point => point.id === selectedId) ?? points.at(-1);
-  const width = Math.max(viewportWidth, touchSize * points.length);
-  const min = points.reduce((n, point) => Math.min(n, point.value), Infinity);
-  const max = points.reduce((n, point) => Math.max(n, point.value), -Infinity);
+  const cellWidth = Math.max(touchSize, viewportWidth / Math.max(1, points.length));
+  const center = cellWidth / 2;
+  const visible = Math.ceil(viewportWidth / cellWidth) + 1;
+  const { min, max } = useMemo(() => ({
+    min: points.reduce((n, point) => Math.min(n, point.value), Infinity),
+    max: points.reduce((n, point) => Math.max(n, point.value), -Infinity),
+  }), [points]);
   const format = (value: number) => metric === 'reps' ? value + ' rep.' : volumeText(value);
-  const samples = points.map((point, i) => ({
-    ...point, x: inset + i * (width - touchSize) / Math.max(1, points.length - 1),
-    y: max === min ? plotHeight / 2 : inset + (max - point.value) / (max - min) * (plotHeight - touchSize),
-  }));
+  const yAt = (value: number) => max === min ? plotHeight / 2
+    : inset + (max - value) / (max - min) * (plotHeight - touchSize);
   return <View style={styles.card}>
     <Heading style={styles.title}>Evolução por treino</Heading>
     <View style={styles.controls}>
@@ -64,27 +65,41 @@ export function ExerciseHistoryChart({ entries, formatDate }: {
           <Copy>{format(max)}</Copy>
           {min !== max && <Copy>{format(min)}</Copy>}
         </View>
-        <ScrollView key={metric} ref={scroll} horizontal style={styles.plot}
-          onLayout={event => setViewportWidth(event.nativeEvent.layout.width)}
-          onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}>
-          <View style={{ width, height: plotHeight + 24 * fontScale }}>
-            <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-              <Svg width={width} height={plotHeight} accessible={false}>
-                {(min === max ? [plotHeight / 2] : [inset, plotHeight - inset]).map(y =>
-                  <Line key={y} x1={0} y1={y} x2={width} y2={y} stroke={colors.border} />)}
-                <Polyline points={samples.map(({ x, y }) => x + ',' + y).join(' ')}
-                  fill="none" stroke={colors.blue} strokeWidth={2} strokeLinejoin="round" />
-              </Svg>
-            </View>
-            {samples.map(point => <Touch key={point.id} accessibilityRole="button"
-              accessibilityState={{ selected: point.id === selected?.id }}
-              accessibilityLabel={formatDate(point.endedAt) + ', ' + point.detail}
-              onPress={() => setSelectedId(point.id)} style={[styles.point, { left: point.x - inset, width: touchSize }]}>
-              <View style={[styles.dot, { top: point.y - 5 }, point.id === selected?.id && [styles.selectedDot, { top: point.y - 8 }]]} />
-              <Copy style={type.caption}>{new Date(point.endedAt).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}</Copy>
-            </Touch>)}
-          </View>
-        </ScrollView>
+        <View style={[styles.plot, { height: plotHeight + 24 * fontScale }]}
+          onLayout={event => setViewportWidth(event.nativeEvent.layout.width)}>
+          {viewportWidth > 0 && <FlatList horizontal data={points} key={metric + ':' + viewportWidth + ':' + cellWidth}
+            keyExtractor={point => String(point.id)}
+            getItemLayout={(_, index) => ({ index, length: cellWidth, offset: cellWidth * index })}
+            initialScrollIndex={Math.max(0, points.length - Math.floor(viewportWidth / cellWidth))}
+            initialNumToRender={visible} maxToRenderPerBatch={visible} windowSize={3}
+            renderItem={({ item: point, index }) => {
+              const y = yAt(point.value);
+              const previous = points[index - 1];
+              const next = points[index + 1];
+              // Adjacent cells meet halfway between their points.
+              const segment = [
+                previous ? '0,' + ((yAt(previous.value) + y) / 2) : '',
+                center + ',' + y,
+                next ? cellWidth + ',' + ((yAt(next.value) + y) / 2) : '',
+              ].filter(Boolean).join(' ');
+              const active = point.id === selected?.id;
+              return <View style={{ width: cellWidth }}>
+                <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                  <Svg width={cellWidth} height={plotHeight} accessible={false}>
+                    {(min === max ? [plotHeight / 2] : [inset, plotHeight - inset]).map(line =>
+                      <Line key={line} x1={0} y1={line} x2={cellWidth} y2={line} stroke={colors.border} />)}
+                    <Polyline points={segment} fill="none" stroke={colors.blue} strokeWidth={2} strokeLinejoin="round" />
+                  </Svg>
+                </View>
+                <Touch accessibilityRole="button" accessibilityState={{ selected: active }}
+                  accessibilityLabel={formatDate(point.endedAt) + ', ' + point.detail}
+                  onPress={() => setSelectedId(point.id)} style={styles.point}>
+                  <View style={[styles.dot, { top: y - 5 }, active && [styles.selectedDot, { top: y - 8 }]]} />
+                  <Copy style={type.caption}>{new Date(point.endedAt).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}</Copy>
+                </Touch>
+              </View>;
+            }} />}
+        </View>
       </View>
       {selected && <Copy accessibilityLiveRegion="polite" style={styles.detail}>
         {formatDate(selected.endedAt)} · {selected.detail}
@@ -103,7 +118,7 @@ const styles = StyleSheet.create({
   controls: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },
   axis: { maxWidth: '38%', justifyContent: 'space-between', paddingVertical: space.md },
   plot: { flex: 1 },
-  point: { position: 'absolute', top: 0, bottom: 0, alignItems: 'center', justifyContent: 'flex-end' },
+  point: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, alignItems: 'center', justifyContent: 'flex-end' },
   dot: { position: 'absolute', width: 10, height: 10, borderRadius: 5, backgroundColor: colors.blue },
   selectedDot: { width: 16, height: 16, borderRadius: 8, borderWidth: 2, borderColor: colors.text },
   detail: { color: colors.text, fontFamily: fonts.label },

@@ -353,15 +353,23 @@ export class UnconfirmedWrite<T> extends Error {
   constructor(readonly verify: () => Promise<T>) { super(); }
 }
 
+function checkRead(signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error('Leitura cancelada');
+}
+
 // All reads and writes share this queue, including reads during a transaction.
-function access<T>(task: (db: SQLiteDatabase) => Promise<T>, write = false): Promise<T> {
+function access<T>(task: (db: SQLiteDatabase) => Promise<T>, write = false, signal?: AbortSignal): Promise<T> {
   const operation = queue.then(async () => {
+    if (!write) checkRead(signal);
     const db = await (connection ??= open().catch((error) => {
       connection = undefined;
       throw error;
     }));
     await checkPending?.();
-    if (!write) return task(db);
+    if (!write) {
+      checkRead(signal);
+      return task(db);
+    }
     let result!: T;
     if (!receipt) await db.execAsync('CREATE TEMP TABLE IF NOT EXISTS write_receipt (id INTEGER PRIMARY KEY, token INTEGER); DELETE FROM temp.write_receipt');
     const token = ++receipt;
@@ -505,8 +513,9 @@ async function capture(db: SQLiteDatabase, planId: number, startedAt: number, le
     if (!plan) throw new WorkoutRuleError('Ficha indisponível');
     const rows = await db.getAllAsync<{ id: number; exercise: number }>(
       'SELECT id, exercise FROM session_set WHERE sessionId = ? ORDER BY number', id);
+    const setsByExercise = groupBy(rows, row => row.exercise);
     const setIds = Object.fromEntries(plan.exercises.map(e =>
-      [e.id, rows.filter(row => row.exercise === e.position).map(row => row.id)]));
+      [e.id, (setsByExercise.get(e.position) ?? []).map(row => row.id)]));
     await db.runAsync('INSERT INTO plan_baseline(sessionId, planId, snapshot) VALUES (?, ?, ?)',
       id, planId, JSON.stringify({ plan, setIds }));
   }
@@ -556,12 +565,12 @@ async function readSets(db: SQLiteDatabase, id: number, legacy = false) {
 
 async function readSession(db: SQLiteDatabase, id?: number): Promise<Session | null> {
   type Header = Omit<Session, 'sets' | 'exercises' | 'circuits' | 'rest'>;
-  const header = id === undefined
-    ? await db.getFirstAsync<Header>(
-      'SELECT id, planId, name, division, objective, startedAt FROM session WHERE endedAt IS NULL')
-    : await db.getFirstAsync<Header>(
-      'SELECT id, planId, name, division, objective, startedAt FROM session WHERE id = ?', id);
-  if (!header) return null;
+  const row = await db.getFirstAsync<Header & { source: number | null; endsAt: number | null; pausedMs: number | null }>(`
+    SELECT s.id, s.planId, s.name, s.division, s.objective, s.startedAt, r.source, r.endsAt, r.pausedMs
+    FROM session s LEFT JOIN rest r ON r.sessionId = s.id
+    WHERE ${id === undefined ? 's.endedAt IS NULL' : 's.id = ?'}`, ...(id === undefined ? [] : [id]));
+  if (!row) return null;
+  const { source, endsAt, pausedMs, ...header } = row;
   const circuits = await db.getAllAsync<Circuit>(`SELECT position, size, rounds, rest
     FROM session_circuit WHERE sessionId = ? ORDER BY position`, header.id);
   const baseSets = await readSets(db, header.id);
@@ -571,14 +580,16 @@ async function readSession(db: SQLiteDatabase, id?: number): Promise<Session | n
   const exercises = await db.getAllAsync<Session['exercises'][number]>(`
     SELECT id, libraryId, originalLibraryId, originalName, note, CASE WHEN originalName IS NULL OR originalLibraryId IS libraryId THEN guidance END AS guidance, skipped, position, name, detail, rest
     FROM session_exercise WHERE sessionId = ? ORDER BY displayOrder IS NULL, displayOrder, position`, header.id);
+  const dropsBySet = groupBy(drops, step => step.setId);
+  const tempoSets = baseSets.some(set => set.tempo !== null) ? groupBy(baseSets, set => set.exercise) : undefined;
+  const exercisesByPosition = tempoSets && new Map(exercises.map(exercise => [exercise.position, exercise]));
   const sets = baseSets.map((set, index) => {
-    const steps = drops.filter(step => step.setId === set.id);
+    const steps = dropsBySet.get(set.id) ?? [];
     if (set.tempo === null) return { ...set, drops: steps, tempo: null };
-    const exercise = exercises.find(e => e.position === set.exercise)!;
-    const incompatible = baseSets.some(row => row.exercise === set.exercise &&
-      (row.targetReps === null || row.restPauseSeconds !== null || row.stoppedAt !== null ||
-        drops.some(step => step.setId === row.id)));
-    const compatible = !incompatible && baseSets[index + 1]?.exercise !== set.exercise
+    const exercise = exercisesByPosition!.get(set.exercise)!;
+    const compatible = baseSets[index + 1]?.exercise !== set.exercise
+      && !tempoSets!.get(set.exercise)!.some(row =>
+        row.targetReps === null || row.restPauseSeconds !== null || row.stoppedAt !== null || dropsBySet.has(row.id))
       && !circuitFor(circuits, set.exercise) && !exercise.id.startsWith('extra-') && exercise.originalName === null;
     const location = `“${header.name}” (treino #${header.id}), ${exercise.name}, série ${set.number} (#${set.id})`;
     return { ...set, drops: steps, tempo: readTempo(set.tempo, compatible, location) };
@@ -589,13 +600,10 @@ async function readSession(db: SQLiteDatabase, id?: number): Promise<Session | n
   }
   sets.sort((a, b) => rank.get(a.exercise)! - rank.get(b.exercise)!
     || a.number - b.number || a.exercise - b.exercise);
-  const timer = await db.getFirstAsync<{ source: number; endsAt: number | null; pausedMs: number | null }>(
-    'SELECT source, endsAt, pausedMs FROM rest WHERE sessionId = ?', header.id);
-  const source = timer && sets.find((set) => set.id === timer.source);
-  const short = !!source?.restPauseSeconds && isSetPending(source);
-  const rest = timer && (timer.endsAt !== null
-    ? { source: timer.source, endsAt: timer.endsAt, short }
-    : { source: timer.source, pausedMs: timer.pausedMs!, short });
+  const restSet = source === null ? undefined : sets.find(set => set.id === source);
+  const short = !!restSet?.restPauseSeconds && isSetPending(restSet);
+  const rest = source === null ? null : endsAt !== null
+    ? { source, endsAt, short } : { source, pausedMs: pausedMs!, short };
   return { ...header, sets, exercises, circuits, rest };
 }
 
@@ -609,12 +617,25 @@ async function writeRest(db: SQLiteDatabase, id: number, rest: Rest | null) {
   id, rest.source, 'endsAt' in rest ? rest.endsAt : null, 'pausedMs' in rest ? rest.pausedMs : null);
 }
 
-async function readPlans(db: SQLiteDatabase, id?: number, blocked?: string[]): Promise<Plan[]> {
+function groupBy<T, K>(items: readonly T[], key: (item: T) => K) {
+  const groups = new Map<K, T[]>();
+  for (const item of items) {
+    const value = key(item);
+    const group = groups.get(value);
+    if (group) group.push(item);
+    else groups.set(value, [item]);
+  }
+  return groups;
+}
+
+async function readPlans(db: SQLiteDatabase, id?: number, blocked?: string[], scope?: 'active' | 'archived'): Promise<Plan[]> {
   const args = id === undefined ? [] : [id];
-  const filter = id === undefined ? '' : 'WHERE planId = ?';
+  const archiveFilter = scope === 'active' ? 'archivedAt IS NULL' : 'archivedAt IS NOT NULL';
+  const filter = id !== undefined ? 'WHERE planId = ?'
+    : scope ? `WHERE planId IN (SELECT id FROM plan WHERE ${archiveFilter})` : '';
   const headers = await db.getAllAsync<Omit<Plan, 'exercises' | 'circuits'>>(`SELECT p.id, p.name, p.division, p.archivedAt,
     o.id AS objectiveId, COALESCE(o.name, '') AS objective FROM plan p
-    LEFT JOIN objective o ON o.id = p.objectiveId ${id === undefined ? '' : 'WHERE p.id = ?'}
+    LEFT JOIN objective o ON o.id = p.objectiveId ${id !== undefined ? 'WHERE p.id = ?' : scope ? `WHERE p.${archiveFilter}` : ''}
     ORDER BY p.objectivePosition, p.id`, ...args);
   const exercises = await db.getAllAsync<Exercise & {
     planId: number; libraryId: number; restPauseSeconds: number | null; restPauseBlocks: number | null; tempo: string | null;
@@ -626,13 +647,18 @@ async function readPlans(db: SQLiteDatabase, id?: number, blocked?: string[]): P
     `SELECT planId, exercise, grams, reps FROM plan_drop ${filter} ORDER BY planId, exercise, step`, ...args);
   const circuits = await db.getAllAsync<Circuit & { planId: number }>(
     `SELECT planId, position, size, rounds, rest FROM plan_circuit ${filter} ORDER BY planId, position`, ...args);
+  const planCircuits = groupBy(circuits, row => row.planId);
+  const planExercises = groupBy(exercises, row => row.planId);
+  const exerciseSets = groupBy(sets, row => row.planId + ':' + row.exercise);
+  const exerciseDrops = groupBy(drops, row => row.planId + ':' + row.exercise);
   const plans: Plan[] = [];
   for (const header of headers) {
-    const blocks = circuits.filter(c => c.planId === header.id).map(({ planId, ...c }) => c);
+    const blocks = (planCircuits.get(header.id) ?? []).map(({ planId, ...c }) => c);
     try {
-      const items = exercises.filter(e => e.planId === header.id).map(({ restPauseSeconds, restPauseBlocks, tempo, ...exercise }) => {
-        const targets = sets.filter(set => set.planId === header.id && set.exercise === exercise.position);
-        const steps = drops.filter(step => step.planId === header.id && step.exercise === exercise.position);
+      const items = (planExercises.get(header.id) ?? []).map(({ restPauseSeconds, restPauseBlocks, tempo, ...exercise }) => {
+        const key = header.id + ':' + exercise.position;
+        const targets = exerciseSets.get(key) ?? [];
+        const steps = exerciseDrops.get(key) ?? [];
         const compatible = targets.length > 0 && !steps.length && restPauseSeconds === null
           && restPauseBlocks === null && !circuitFor(blocks, exercise.position);
         const kind = header.archivedAt === null ? 'ficha' : 'ficha arquivada';
@@ -680,9 +706,9 @@ async function findOrCreateObjective(db: SQLiteDatabase, input: string) {
   return objective!.id;
 }
 
-async function readLibrary(db: SQLiteDatabase) {
+async function readLibrary(db: SQLiteDatabase, scope?: 'active') {
   const blockedPlans: string[] = [];
-  return { plans: await readPlans(db, undefined, blockedPlans), blockedPlans, objectives: await readObjectives(db), last: await lastWorkoutRef(db) };
+  return { plans: await readPlans(db, undefined, blockedPlans, scope), blockedPlans, objectives: await readObjectives(db), last: await lastWorkoutRef(db) };
 }
 
 function lastWorkoutRef(db: SQLiteDatabase) {
@@ -691,9 +717,8 @@ function lastWorkoutRef(db: SQLiteDatabase) {
   );
 }
 
-export function loadWorkout() {
-  return access(async (db) => {
-    const activity = await db.getAllAsync<PlanActivity>(`
+function readPlanActivity(db: SQLiteDatabase) {
+  return db.getAllAsync<PlanActivity>(`
       WITH workouts AS (
         SELECT s.id, s.planId, s.endedAt,
           CASE WHEN MIN(CASE WHEN ${fullyCompletedSet} THEN 1 ELSE 0 END) = 1
@@ -704,18 +729,47 @@ export function loadWorkout() {
       SELECT planId, MAX(endedAt) AS lastAt, COALESCE(SUM(elapsed), 0) AS duration, COUNT(elapsed) AS completed
       FROM workouts GROUP BY planId ORDER BY lastAt DESC, MAX(id) DESC
     `);
-    let session: Session | null = null;
-    let blockedSession: string | undefined;
-    let blockedPlanId: number | undefined;
-    try {
-      session = await readSession(db);
-    } catch (error) {
-      if (!(error instanceof CadenceError)) throw error;
-      blockedSession = error.message;
-      blockedPlanId = (await db.getFirstAsync<{ planId: number }>('SELECT planId FROM session WHERE endedAt IS NULL'))?.planId;
-    }
-    return { ...await readLibrary(db), session, blockedSession, blockedPlanId, activity, legacyWarning };
+}
+
+export function loadPlanActivity() {
+  return access(readPlanActivity);
+}
+
+export function loadArchivedPlans() {
+  return access(async db => {
+    const blockedPlans: string[] = [];
+    return { plans: await readPlans(db, undefined, blockedPlans, 'archived'), blockedPlans };
   });
+}
+
+async function readWorkout(db: SQLiteDatabase, startup: boolean) {
+  let session: Session | null = null;
+  let blockedSession: string | undefined;
+  let blockedPlanId: number | undefined;
+  try {
+    session = await readSession(db);
+  } catch (error) {
+    if (!(error instanceof CadenceError)) throw error;
+    blockedSession = error.message;
+    blockedPlanId = (await db.getFirstAsync<{ planId: number }>('SELECT planId FROM session WHERE endedAt IS NULL'))?.planId;
+  }
+  const library = await readLibrary(db, startup ? 'active' : undefined);
+  const activity = startup
+    ? await db.getAllAsync<PlanActivity>(`
+        SELECT s.planId, MAX(s.endedAt) AS lastAt, 0 AS duration, 0 AS completed
+        FROM session s JOIN plan p ON p.id = s.planId AND p.archivedAt IS NULL
+        WHERE s.endedAt IS NOT NULL AND ${hasEffort}
+        GROUP BY s.planId ORDER BY lastAt DESC, MAX(s.id) DESC`)
+    : await readPlanActivity(db);
+  return { ...library, session, blockedSession, blockedPlanId, activity, legacyWarning };
+}
+
+export function loadWorkout() {
+  return access(db => readWorkout(db, false));
+}
+
+export function loadWorkoutStart() {
+  return access(db => readWorkout(db, true));
 }
 
 // B01 checks the envelope in SQL. An unknown nested format must also keep the template.
@@ -940,30 +994,42 @@ async function writePlanBlocks(db: SQLiteDatabase, planId: number, draft: PlanDr
       }
     }
   }
+  const targets: (number | null)[][] = [];
+  const drops: (number | null)[][] = [];
   for (const [position, exercise] of exercises.entries()) {
-    const existing = original?.exercises.find((item) => item.id === exercise.id && item.libraryId === exercise.libraryId);
-    const libraryItem = await db.getFirstAsync<Pick<LibraryExercise, 'id' | 'name'>>('SELECT id, name FROM exercise_library WHERE id = ?', exercise.libraryId);
-    if (!libraryItem) throw new WorkoutRuleError('Exercício indisponível na biblioteca.');
+    const existing = original?.exercises.find(item => item.id === exercise.id && item.libraryId === exercise.libraryId);
     const guidance = exercise.guidance?.trim() || null;
     if (guidance && guidance.length > 500) throw new WorkoutRuleError('Limite de 500 caracteres na orientação da ficha');
     const tempo = exercise.tempo;
-    await db.runAsync(`INSERT INTO plan_exercise (planId, position, id, name, detail, rest, restPauseSeconds, restPauseBlocks, tempo, libraryId, guidance)
-      VALUES (?, ?, COALESCE(?, 'local-' || lower(hex(randomblob(16)))), ?, ?, ?, ?, ?, ?, ?, ?)`,
-    planId, position, existing?.id ?? null, existing?.name ?? libraryItem.name, existing?.detail ?? '', Number(exercise.rest),
+    const inserted = await db.runAsync(`INSERT INTO plan_exercise (planId, position, id, name, detail, rest, restPauseSeconds, restPauseBlocks, tempo, libraryId, guidance)
+      SELECT ?, ?, COALESCE(?, 'local-' || lower(hex(randomblob(16)))), COALESCE(?, l.name), ?, ?, ?, ?, ?, l.id, ?
+      FROM exercise_library l WHERE l.id = ?`,
+    planId, position, existing?.id ?? null, existing?.name ?? null, existing?.detail ?? '', Number(exercise.rest),
     exercise.restPause ? Number(exercise.restPause.seconds) : null,
     exercise.restPause ? Number(exercise.restPause.blocks) : null,
     tempo ? JSON.stringify(Object.fromEntries(TEMPO_PHASES.map(([phase]) => [phase, Number(tempo[phase])]))) : null,
-    libraryItem.id, guidance);
+    guidance, exercise.libraryId);
+    if (!inserted.changes) throw new WorkoutRuleError('Exercício indisponível na biblioteca.');
     for (let number = 1; number <= Number(exercise.count); number++) {
       const { grams, reps } = parseSet(plannedSet(exercise, number - 1));
-      await db.runAsync('INSERT INTO plan_set (planId, exercise, number, grams, reps) VALUES (?, ?, ?, ?, ?)',
-        planId, position, number, grams, reps);
+      targets.push([planId, position, number, grams, reps]);
     }
     for (const [index, step] of exercise.drops.entries()) {
       const { grams, reps } = parseSet(step);
-      await db.runAsync('INSERT INTO plan_drop (planId, exercise, step, grams, reps) VALUES (?, ?, ?, ?, ?)',
-        planId, position, index + 1, grams, reps);
+      drops.push([planId, position, index + 1, grams, reps]);
     }
+  }
+  await insertPlanRows(db, 'plan_set', 'number', targets);
+  await insertPlanRows(db, 'plan_drop', 'step', drops);
+}
+
+async function insertPlanRows(db: SQLiteDatabase, table: 'plan_set' | 'plan_drop', ordinal: 'number' | 'step',
+  rows: (number | null)[][]) {
+  // Five bind parameters per row, including on SQLite builds with a 999-variable limit.
+  for (let start = 0; start < rows.length; start += 100) {
+    const batch = rows.slice(start, start + 100);
+    await db.runAsync(`INSERT INTO ${table} (planId, exercise, ${ordinal}, grams, reps)
+      VALUES ${batch.map(() => '(?, ?, ?, ?, ?)').join(', ')}`, ...batch.flat());
   }
 }
 
@@ -975,7 +1041,7 @@ function planStructure({ exercises, circuits }: Plan) {
       : value);
 }
 
-async function readReview(db: SQLiteDatabase, id: number, reportInvalid = false) {
+async function readReview(db: SQLiteDatabase, id: number, { reportInvalid = false, validateSession = false } = {}) {
   const row = await db.getFirstAsync<{ snapshot: string; stale: number; active: number | null; hasDraft: number }>(`
     SELECT b.snapshot, b.stale, p.id AS active,
       EXISTS (SELECT 1 FROM plan_draft WHERE scope = 'plan:' || b.planId) AS hasDraft
@@ -983,9 +1049,9 @@ async function readReview(db: SQLiteDatabase, id: number, reportInvalid = false)
     JOIN session s ON s.id = b.sessionId AND s.planId = b.planId
     LEFT JOIN plan p ON p.id = b.planId AND p.archivedAt IS NULL
     WHERE b.sessionId = ? AND s.endedAt IS NOT NULL`, id);
-  if (!row) return null;
+  if (!row && !validateSession) return null;
   const session = await readSession(db, id);
-  if (!session) return null;
+  if (!row || !session) return null;
   const parsed = decode(row.snapshot);
   if (!parsed || !isBaseline(parsed.value, id)) {
     if (reportInvalid) throw new WorkoutRuleError(parsed
@@ -1008,12 +1074,26 @@ async function readReview(db: SQLiteDatabase, id: number, reportInvalid = false)
 }
 
 export function reviewPlan(id: number, reportInvalid = false) {
-  return access(db => readReview(db, id, reportInvalid));
+  return access(db => readReview(db, id, { reportInvalid }));
+}
+
+async function discardBaselineWithoutChanges(db: SQLiteDatabase, session: Session) {
+  const row = await db.getFirstAsync<{ snapshot: string }>(
+    'SELECT snapshot FROM plan_baseline WHERE sessionId = ? AND planId = ?', session.id, session.planId);
+  if (!row) return;
+  const parsed = decode(row.snapshot);
+  if (!parsed || !isBaseline(parsed.value, session.id)) return;
+  const diff = comparePlan(parsed.value, session);
+  // The finalized session is immutable. Keep incompatible snapshots and any
+  // proposal that could still show a conflict.
+  if (diff?.changes.length === 0) {
+    await db.runAsync('DELETE FROM plan_baseline WHERE sessionId = ?', session.id);
+  }
 }
 
 export function updateFromWorkout(id: number, selection: Selection) {
   return access(async db => {
-    const review = await readReview(db, id);
+    const review = await readReview(db, id, { validateSession: true });
     if (!review || review.conflict) return null;
     const { draft, effective, error } = previewPlan(review.diff, selection);
     if (!effective || error) throw new WorkoutRuleError(error || 'Selecione uma alteração.');
@@ -1169,7 +1249,7 @@ export function replaceExercise(id: number, position: number, libraryId: number,
       WHERE sessionId = ? AND position = ?`, libraryId, item.name, id, position);
     await db.runAsync(`UPDATE session_set SET targetGrams = NULL, grams = NULL, reps = COALESCE(targetReps, reps)
       WHERE sessionId = ? AND exercise = ?`, id, position);
-    return { session: (await readSession(db, id))!, previous: await readPrevious(db, id) };
+    return { session: (await readSession(db, id))!, previous: await readPrevious(db, id, libraryId) };
   });
 }
 
@@ -1204,13 +1284,16 @@ export async function saveSet(id: number, setId: number, input: SetInput, comple
     const { grams, reps } = values;
     if (complete && grams !== null && exercise.libraryId !== null && !circuit
         && target.tempo === null && target.restPauseSeconds === null && target.drops.length === 0) {
-      const marks = await db.getAllAsync<LoadedSet & { endedAt: number | null }>(`
-        SELECT ss.grams, ss.reps, s.endedAt
-        ${completedTraditionalSets}
-          AND (s.endedAt IS NOT NULL OR s.id = ?)
-          AND e.libraryId = ? AND ss.grams IS NOT NULL`, id, exercise.libraryId);
-      personalRecord = marks.some(mark => mark.endedAt !== null) && marks.every((mark) =>
-        compareSetMarks({ grams, reps }, mark) > 0);
+      const mark = await db.getFirstAsync<{ record: number }>(`
+        SELECT EXISTS (
+          SELECT 1 ${completedTraditionalSets}
+          AND e.libraryId = ? AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL
+        ) AND NOT EXISTS (
+          SELECT 1 ${completedTraditionalSets}
+          AND e.libraryId = ? AND (s.endedAt IS NOT NULL OR s.id = ?)
+          AND (ss.grams, ss.reps) >= (?, ?)
+        ) AS record`, exercise.libraryId, exercise.libraryId, id, grams, reps);
+      personalRecord = mark?.record === 1;
     }
     const completedAt = complete ? now : null;
     if (step === 0) {
@@ -1292,11 +1375,20 @@ export function addSet(id: number, exercise: number, expectedLastId: number) {
   });
 }
 
-// Move toward the free slot first to respect UNIQUE(sessionId, exercise, number).
-async function shiftSets(db: SQLiteDatabase, rows: TrainingSet[], delta: 1 | -1) {
-  for (const row of delta === 1 ? [...rows].reverse() : rows) {
-    await db.runAsync('UPDATE session_set SET number = ? WHERE id = ?', row.number + delta, row.id);
+async function shiftSets(db: SQLiteDatabase, sessionId: number, rows: TrainingSet[], delta: 1 | -1) {
+  const first = rows[0];
+  if (!first) return;
+  if (rows.length === 1) {
+    await db.runAsync('UPDATE session_set SET number = ? WHERE id = ?', first.number + delta, first.id);
+    return;
   }
+  const last = rows[rows.length - 1].number;
+  // Temporarily move the suffix above the occupied range to preserve uniqueness.
+  const offset = last - first.number + 2;
+  const shift = `UPDATE session_set SET number = number + ?
+    WHERE sessionId = ? AND exercise = ? AND number BETWEEN ? AND ?`;
+  await db.runAsync(shift, offset, sessionId, first.exercise, first.number, last);
+  await db.runAsync(shift, delta - offset, sessionId, first.exercise, first.number + offset, last + offset);
 }
 
 export function removeSet(id: number, setId: number) {
@@ -1308,7 +1400,7 @@ export function removeSet(id: number, setId: number) {
     if (rows.length <= 1) throw new WorkoutRuleError('Mantenha pelo menos uma série');
     const exercise = active.exercises.find(item => item.position === set.exercise)!;
     await db.runAsync('DELETE FROM session_set WHERE id = ?', setId);
-    await shiftSets(db, rows.filter(item => item.number > set.number), -1);
+    await shiftSets(db, id, rows.filter(item => item.number > set.number), -1);
 
     // Keep the committed values in memory only for the brief undo action.
     const restore = () => changeSession(id, async (connection, current) => {
@@ -1317,7 +1409,7 @@ export function removeSet(id: number, setId: number) {
       if (!occurrence || occurrence.libraryId !== exercise.libraryId || !canEditSets(current, set.exercise)
         || remaining.length !== rows.length - 1
         || rows.filter(item => item.id !== setId).some((item, index) => item.id !== remaining[index].id)) return;
-      await shiftSets(connection, remaining.filter(item => item.number >= set.number), 1);
+      await shiftSets(connection, id, remaining.filter(item => item.number >= set.number), 1);
       await connection.runAsync(`INSERT INTO session_set
         (id, sessionId, exercise, number, targetGrams, targetReps, grams, reps)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, set.id, id, set.exercise, set.number,
@@ -1366,6 +1458,7 @@ export function finishWorkout(id: number, mode: FinishMode) {
     const endedAt = Math.max(Date.now(), session.startedAt);
     await db.runAsync('UPDATE session SET endedAt = ? WHERE id = ?', endedAt, id);
     await writeRest(db, id, null);
+    await discardBaselineWithoutChanges(db, session);
     const report = (await readReports(db, session)).find(entry => entry.id === id);
     if (!report) throw new WorkoutRuleError('Resumo indisponível');
     return { ...report, objectives: await readObjectives(db), last: await lastWorkoutRef(db) };
@@ -1384,14 +1477,11 @@ export type WorkoutReport = SessionMetrics & {
   increases: { name: string; grams: number }[];
 };
 
-// Session IDs follow workout order even if the device clock moves backward.
-async function readReports(db: SQLiteDatabase, current?: Session): Promise<WorkoutReport[]> {
-  // On finish, only the current plan's sessions and the relevant exercise marks are needed.
-  const sessionFilter = current ? `AND s.id IN (SELECT id FROM session s WHERE planId = ? AND endedAt IS NOT NULL
-    AND (s.id = ? OR ${hasEffort})
-    AND (endedAt, id) <= (SELECT endedAt, id FROM session WHERE id = ?) ORDER BY endedAt DESC, id DESC LIMIT 2)` : '';
-  const markFilter = current ? 'AND e.libraryId IN (SELECT libraryId FROM session_exercise WHERE sessionId = ?)' : '';
-  const sessions = await db.getAllAsync<SessionMetrics>(`
+export type WorkoutListReport = Pick<WorkoutReport, keyof SessionMetrics | 'records'>;
+export type HistoryIndexEntry = Pick<SessionMetrics, 'id' | 'planId' | 'name' | 'objective' | 'endedAt' | 'registered'>;
+
+function readSessionMetrics(db: SQLiteDatabase, sessionFilter: string, args: number[]) {
+  return db.getAllAsync<SessionMetrics>(`
     WITH included AS (
       SELECT s.* FROM session s WHERE s.endedAt IS NOT NULL ${sessionFilter}
     ), efforts AS (
@@ -1410,29 +1500,62 @@ async function readReports(db: SQLiteDatabase, current?: Session): Promise<Worko
       COUNT(DISTINCT CASE WHEN ss.completedAt IS NOT NULL THEN ss.exercise END) AS exercises,
       t.volume, COALESCE(t.repetitions, 0) AS repetitions
     FROM included s JOIN session_set ss ON ss.sessionId = s.id LEFT JOIN totals t ON t.sessionId = s.id
-    GROUP BY s.id ORDER BY s.endedAt, s.id`, ...(current ? [current.planId, current.id, current.id] : []));
-  const marks = await db.getAllAsync<Mark>(`
-    SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps FROM (
+    GROUP BY s.id ORDER BY s.endedAt, s.id`, ...args);
+}
+
+// Session IDs follow workout order even if the device clock moves backward.
+function readMarks(db: SQLiteDatabase, sessionFilter: string, args: number[], target?: number) {
+  const recordCheck = target !== undefined ? `, CASE WHEN mark.sessionId = ? THEN EXISTS (
+      SELECT 1 ${completedTraditionalSets}
+      AND s.endedAt IS NOT NULL AND s.id < mark.sessionId
+      AND e.libraryId = mark.libraryId AND ss.grams IS NOT NULL
+    ) AND NOT EXISTS (
+      SELECT 1 ${completedTraditionalSets}
+      AND s.endedAt IS NOT NULL AND s.id < mark.sessionId
+      AND e.libraryId = mark.libraryId AND (ss.grams, ss.reps) >= (mark.grams, mark.reps)
+    ) ELSE 0 END AS isRecord` : '';
+  return db.getAllAsync<Mark & { isRecord?: number }>(`
+    SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps ${recordCheck} FROM (
       SELECT s.id AS sessionId, s.endedAt, e.libraryId, e.name AS exerciseName, ss.grams, ss.reps,
         ROW_NUMBER() OVER (PARTITION BY s.id, e.libraryId ORDER BY ss.grams DESC, ss.reps DESC, ss.id) AS rank
       ${completedTraditionalSets} AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL AND e.libraryId IS NOT NULL
-        ${markFilter}
-    ) WHERE rank = 1 ORDER BY sessionId, libraryId`, ...(current ? [current.id] : []));
+        ${sessionFilter}
+    ) mark WHERE rank = 1 ORDER BY sessionId, libraryId`, ...(target === undefined ? args : [target, ...args]));
+}
+
+function recordMarks(marks: Awaited<ReturnType<typeof readMarks>>, scoped: boolean) {
+  const records = new Map<number, Mark[]>();
   const best = new Map<number, Mark>();
+  for (const mark of marks) {
+    if (scoped) {
+      if (!mark.isRecord) continue;
+    } else {
+      const prior = best.get(mark.libraryId);
+      if (prior && compareSetMarks(mark, prior) <= 0) continue;
+      best.set(mark.libraryId, mark);
+      if (!prior) continue;
+    }
+    const { isRecord, ...record } = mark;
+    const list = records.get(mark.sessionId) ?? [];
+    list.push(record);
+    records.set(mark.sessionId, list);
+  }
+  return records;
+}
+
+async function readReports(db: SQLiteDatabase, current?: Pick<Session, 'id' | 'planId'>): Promise<WorkoutReport[]> {
+  const sessionFilter = current ? `AND s.id IN (SELECT id FROM session s WHERE planId = ? AND endedAt IS NOT NULL
+    AND (s.id = ? OR ${hasEffort})
+    AND (endedAt, id) <= (SELECT endedAt, id FROM session WHERE id = ?) ORDER BY endedAt DESC, id DESC LIMIT 2)` : '';
+  const args = current ? [current.planId, current.id, current.id] : [];
+  const sessions = await readSessionMetrics(db, sessionFilter, args);
+  const marks = await readMarks(db, sessionFilter, args, current?.id);
+  const newRecords = recordMarks(marks, !!current);
   const bySession = new Map<number, Mark[]>();
-  const newRecords = new Map<number, Mark[]>();
   for (const mark of marks) {
     const list = bySession.get(mark.sessionId) ?? [];
     list.push(mark);
     bySession.set(mark.sessionId, list);
-    const prior = best.get(mark.libraryId);
-    if (prior && compareSetMarks(mark, prior) <= 0) continue;
-    best.set(mark.libraryId, mark);
-    if (prior) {
-      const records = newRecords.get(mark.sessionId) ?? [];
-      records.push(mark);
-      newRecords.set(mark.sessionId, records);
-    }
   }
   const last = new Map<number, SessionMetrics>();
   return sessions.map(entry => {
@@ -1454,6 +1577,90 @@ export function listHistory() {
   return access(readReports);
 }
 
+export function listHistoryIndex(signal?: AbortSignal) {
+  return access(db => db.getAllAsync<HistoryIndexEntry>(`
+    SELECT s.id, s.planId, s.name, s.objective, s.endedAt, ${hasEffort} AS registered
+    FROM session s WHERE s.endedAt IS NOT NULL
+      AND EXISTS (SELECT 1 FROM session_set ss WHERE ss.sessionId = s.id)
+    ORDER BY s.endedAt DESC, s.id DESC`), false, signal);
+}
+
+async function readListReports(db: SQLiteDatabase, filter: string, args: number[], signal?: AbortSignal): Promise<WorkoutListReport[]> {
+  const sessions = await readSessionMetrics(db, filter, args);
+  checkRead(signal);
+  const records = filter ? await readScopedRecords(db, filter, args) : recordMarks(await readMarks(db, '', []), false);
+  return sessions.map(entry => ({ ...entry, records: records.get(entry.id) ?? [] })).reverse();
+}
+
+async function readScopedRecords(db: SQLiteDatabase, filter: string, args: number[]) {
+  // A date slice can contain nonconsecutive IDs. Seed each exercise with its
+  // best earlier mark, then include the intervening sessions before picking records.
+  const records = await db.getAllAsync<Mark>(`
+    WITH targets AS MATERIALIZED (
+      SELECT s.id AS sessionId, e.libraryId
+      ${completedTraditionalSets}
+        AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL AND e.libraryId IS NOT NULL ${filter}
+      GROUP BY s.id, e.libraryId
+    ), limits AS MATERIALIZED (
+      SELECT libraryId, MIN(sessionId) AS firstId, MAX(sessionId) AS lastId
+      FROM targets GROUP BY libraryId
+    ), baseline AS MATERIALIZED (
+      SELECT scope.libraryId, (
+        SELECT ss.id ${completedTraditionalSets}
+        AND e.libraryId = scope.libraryId AND s.endedAt IS NOT NULL AND e.sessionId < scope.firstId
+        AND ss.grams IS NOT NULL ORDER BY ss.grams DESC, ss.reps DESC LIMIT 1
+      ) AS setId FROM limits scope
+    ), ranked AS (
+      SELECT s.id AS sessionId, s.endedAt, e.libraryId, e.name AS exerciseName, ss.grams, ss.reps,
+        ROW_NUMBER() OVER (PARTITION BY s.id, e.libraryId ORDER BY ss.grams DESC, ss.reps DESC, ss.id) AS rank
+      FROM limits scope CROSS JOIN session_exercise e
+        ON e.libraryId = scope.libraryId AND e.sessionId BETWEEN scope.firstId AND scope.lastId
+      JOIN session s ON s.id = e.sessionId
+      JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
+      WHERE ${traditionalSetConditions} AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL
+    ), marks AS (
+      SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps FROM ranked WHERE rank = 1
+      UNION ALL
+      SELECT 0, 0, b.libraryId, '', ss.grams, ss.reps FROM baseline b JOIN session_set ss ON ss.id = b.setId
+    ), past AS (
+      SELECT marks.*,
+        MAX(grams) OVER (PARTITION BY libraryId ORDER BY sessionId ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS bestGrams,
+        MAX(reps) OVER (PARTITION BY libraryId, grams ORDER BY sessionId ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS bestReps
+      FROM marks
+    )
+    SELECT p.sessionId, p.endedAt, p.libraryId, p.exerciseName, p.grams, p.reps
+    FROM past p JOIN targets t USING (sessionId, libraryId)
+    WHERE p.grams > p.bestGrams OR (p.grams = p.bestGrams AND p.reps > p.bestReps)
+    ORDER BY p.sessionId, p.libraryId`, ...args);
+  const bySession = new Map<number, Mark[]>();
+  for (const mark of records) {
+    const list = bySession.get(mark.sessionId) ?? [];
+    list.push({ ...mark });
+    bySession.set(mark.sessionId, list);
+  }
+  return bySession;
+}
+
+export const historyPageSize = 30;
+
+export function loadHistoryPage(ids: number[], signal?: AbortSignal) {
+  return access(db => ids.length
+    ? readListReports(db, `AND s.id IN (${ids.map(() => '?').join(', ')})`, ids, signal)
+    : Promise.resolve([]), false, signal);
+}
+
+export function loadHistoryDetail(id: number, signal?: AbortSignal) {
+  return access(async db => {
+    const target = await db.getFirstAsync<Pick<Session, 'id' | 'planId'>>(
+      'SELECT id, planId FROM session WHERE id = ? AND endedAt IS NOT NULL', id);
+    if (!target) return null;
+    const session = await readSession(db, id);
+    checkRead(signal);
+    const entry = (await readReports(db, target)).find(report => report.id === id);
+    return session && entry ? { session, entry } : null;
+  }, false, signal);
+}
+
 export function loadHistoryEntry(id: number) {
   return access(async (db) => {
     const entry = await db.getFirstAsync<{ id: number }>(
@@ -1462,11 +1669,7 @@ export function loadHistoryEntry(id: number) {
   });
 }
 
-const completedTraditionalSets = `
-  FROM session_exercise e
-  JOIN session s ON s.id = e.sessionId
-  JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
-  WHERE ss.completedAt IS NOT NULL
+const traditionalSetConditions = `ss.completedAt IS NOT NULL
     AND ss.tempo IS NULL AND ss.restPauseSeconds IS NULL
     AND NOT EXISTS (SELECT 1 FROM session_drop d WHERE d.setId = ss.id)
     AND NOT EXISTS (
@@ -1474,10 +1677,16 @@ const completedTraditionalSets = `
         AND e.position >= c.position AND e.position < c.position + c.size
     )`;
 
+const completedTraditionalSets = `
+  FROM session_exercise e
+  JOIN session s ON s.id = e.sessionId
+  JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
+  WHERE ${traditionalSetConditions}`;
+
 const statisticsPeriod = 's.endedAt >= ? AND s.endedAt < ?';
 const allTime: WorkoutPeriod = { start: Number.MIN_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER };
 
-export function loadStatistics({ start, end }: WorkoutPeriod = allTime) {
+export function loadStatistics({ start, end }: WorkoutPeriod = allTime, signal?: AbortSignal) {
   return access(async (db) => {
     const groups = await db.getAllAsync<{ muscleGroup: MuscleGroup | null; sets: number }>(`
       SELECT l.muscleGroup, COUNT(*) AS sets
@@ -1488,6 +1697,7 @@ export function loadStatistics({ start, end }: WorkoutPeriod = allTime) {
       WHERE ${statisticsPeriod} AND ${fullyCompletedSet}
       GROUP BY l.muscleGroup
       ORDER BY sets DESC, l.muscleGroup`, start, end);
+    checkRead(signal);
     const exercises = await db.getAllAsync<LibraryExercise>(`
       SELECT l.id, l.name, l.muscleGroup FROM exercise_library l
       WHERE EXISTS (
@@ -1495,9 +1705,12 @@ export function loadStatistics({ start, end }: WorkoutPeriod = allTime) {
           AND ${statisticsPeriod} AND e.libraryId = l.id
       )
       ORDER BY l.nameKey`, start, end);
-    const reports = (await readReports(db)).filter(entry => entry.registered && entry.endedAt >= start && entry.endedAt < end);
+    checkRead(signal);
+    const unrestricted = start === allTime.start && end === allTime.end;
+    const reports = (await readListReports(db, unrestricted ? '' : `AND ${statisticsPeriod} AND ${hasEffort}`,
+      unrestricted ? [] : [start, end], signal)).filter(entry => entry.registered);
     return { groups, exercises, reports };
-  });
+  }, false, signal);
 }
 
 type LoadedSet = SetValues & { grams: number };
@@ -1510,7 +1723,7 @@ export type ExerciseHistoryEntry = Pick<HistoryEntry, 'id' | 'name' | 'endedAt'>
   sets: (SetValues & { id: number; number: number })[];
 };
 
-export function listExerciseHistory(libraryId: number, { start, end }: WorkoutPeriod = allTime, includeNotes = true) {
+export function listExerciseHistory(libraryId: number, { start, end }: WorkoutPeriod = allTime, includeNotes = true, signal?: AbortSignal) {
   return access(async (db) => {
     const rows = await db.getAllAsync<Omit<ExerciseHistoryEntry, 'sets'> & SetValues & {
       setId: number; number: number;
@@ -1520,6 +1733,7 @@ export function listExerciseHistory(libraryId: number, { start, end }: WorkoutPe
         AND ${statisticsPeriod} AND e.libraryId = ?
       ORDER BY s.endedAt DESC, s.id DESC, e.position, ss.number, ss.id`, start, end, libraryId);
 
+    checkRead(signal);
     const entries = new Map<number, ExerciseHistoryEntry>();
     let record: { grams: number; reps: number; endedAt: number } | undefined;
     for (const { id, name, endedAt, setId, number, grams, reps } of rows) {
@@ -1544,26 +1758,42 @@ export function listExerciseHistory(libraryId: number, { start, end }: WorkoutPe
       WHERE e.libraryId = ? AND e.note IS NOT NULL AND ${statisticsPeriod}
       ORDER BY s.endedAt DESC, s.id DESC, e.displayOrder IS NULL, e.displayOrder, e.position`, libraryId, start, end);
     return { entries: [...entries.values()], record, notes };
-  });
+  }, false, signal);
 }
 
 export function loadPrevious(sessionId: number) {
   return access(db => readPrevious(db, sessionId));
 }
 
-async function readPrevious(db: SQLiteDatabase, sessionId: number) {
+async function readPrevious(db: SQLiteDatabase, sessionId: number, libraryId?: number) {
+  const noteSets = `FROM session_exercise e
+    JOIN session s ON s.id = e.sessionId
+    JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
+    WHERE e.libraryId = workout.libraryId AND ${fullyCompletedSet}`;
+  const traditionalSets = `${completedTraditionalSets} AND e.libraryId = workout.libraryId`;
+  // Try the date index first for frequently used exercises. Fall back to the
+  // library index for sparse history instead of scanning every dated session.
+  const latestSession = (sets: string) => `COALESCE((
+    SELECT candidate.id FROM recent_sessions candidate
+    WHERE EXISTS (SELECT 1 ${sets} AND s.id = candidate.id)
+    ORDER BY candidate.endedAt DESC, candidate.id DESC LIMIT 1
+  ), (
+    SELECT s.id ${sets} AND s.endedAt IS NOT NULL
+    ORDER BY s.endedAt DESC, s.id DESC LIMIT 1
+  ))`;
   const rows = await db.getAllAsync<{ libraryId: number; grams: number | null; reps: number | null; note: string | null }>(`
-    WITH workout_exercises AS (
-      SELECT DISTINCT libraryId FROM session_exercise WHERE sessionId = ? AND libraryId IS NOT NULL
+    WITH recent_sessions AS MATERIALIZED (
+      SELECT id, endedAt FROM session WHERE endedAt IS NOT NULL
+      ORDER BY endedAt DESC, id DESC LIMIT 32
+    ), workout_exercises AS (
+      ${libraryId === undefined
+        ? 'SELECT DISTINCT libraryId FROM session_exercise WHERE sessionId = ? AND libraryId IS NOT NULL'
+        : 'SELECT ? AS libraryId'}
     )
     SELECT workout.libraryId, previous.grams, previous.reps, (
-      SELECT e.note FROM session_exercise e
-      JOIN session s ON s.id = e.sessionId
-      JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
-      WHERE s.endedAt IS NOT NULL AND e.libraryId = workout.libraryId AND ${fullyCompletedSet}
+      SELECT e.note ${noteSets} AND s.id = ${latestSession(noteSets)}
       -- A série com etapas só termina na última redução ou bloco adicional.
-      ORDER BY s.endedAt DESC, s.id DESC,
-        COALESCE((SELECT d.completedAt FROM session_drop d
+      ORDER BY COALESCE((SELECT d.completedAt FROM session_drop d
                   WHERE d.setId = ss.id ORDER BY d.step DESC LIMIT 1), ss.completedAt) DESC,
         ss.id DESC
       LIMIT 1
@@ -1571,10 +1801,9 @@ async function readPrevious(db: SQLiteDatabase, sessionId: number) {
     FROM workout_exercises workout
     LEFT JOIN session_set previous ON previous.id = (
       SELECT ss.id
-      ${completedTraditionalSets}
-        AND s.endedAt IS NOT NULL AND e.libraryId = workout.libraryId
-      ORDER BY s.endedAt DESC, s.id DESC, ss.completedAt DESC, ss.id DESC
+      ${traditionalSets} AND s.id = ${latestSession(traditionalSets)}
+      ORDER BY ss.completedAt DESC, ss.id DESC
       LIMIT 1
-    )`, sessionId);
+    )`, libraryId ?? sessionId);
   return new Map(rows.filter(row => row.reps !== null || row.note).map(({ libraryId, ...value }) => [libraryId, value]));
 }

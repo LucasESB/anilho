@@ -1,4 +1,4 @@
-import type { WorkoutReport } from './storage';
+import type { WorkoutListReport } from './storage';
 
 export function dayStart(time: number, offset = 0) {
   const date = new Date(time);
@@ -28,7 +28,7 @@ export function durationText(milliseconds: number) {
   return minutes ? minutes + ' min ' + seconds % 60 + ' s' : seconds + ' s';
 }
 
-export function calendarFrequency(entries: Pick<WorkoutReport, 'endedAt' | 'registered'>[], first: number, next: number) {
+export function calendarFrequency(entries: Pick<WorkoutListReport, 'endedAt' | 'registered'>[], first: number, next: number) {
   const counts = new Map<number, number>();
   for (const entry of entries) {
     if (entry.endedAt < first || entry.endedAt >= next) continue;
@@ -40,15 +40,15 @@ export function calendarFrequency(entries: Pick<WorkoutReport, 'endedAt' | 'regi
   return { counts, trainingDays };
 }
 
-export function periodTotals(entries: WorkoutReport[]) {
+export function periodTotals(entries: WorkoutListReport[]) {
   const days = new Set(entries.map(entry => dayStart(entry.endedAt)));
   const volume = entries.reduce<number | null>((sum, entry) =>
     entry.volume === null ? sum : (sum ?? 0) + entry.volume, null);
   return { days: days.size, volume, records: entries.reduce((sum, entry) => sum + entry.records.length, 0) };
 }
 
-export function weeklyTotals(entries: WorkoutReport[], start: number, end: number) {
-  const weeks = new Map<number, WorkoutReport[]>();
+export function weeklyTotals(entries: WorkoutListReport[], start: number, end: number) {
+  const weeks = new Map<number, WorkoutListReport[]>();
   for (const entry of entries) {
     const week = weekStart(entry.endedAt);
     if (!weeks.has(week)) weeks.set(week, []);

@@ -12,6 +12,7 @@ export type Failure = {
 export class Operations {
   private generation = 0;
   private active?: Operation;
+  private abortRead?: () => void;
 
   get busy() { return !!this.active; }
 
@@ -23,19 +24,23 @@ export class Operations {
 
   reset() {
     this.generation++;
+    this.abortRead?.();
+    this.abortRead = undefined;
     this.active = undefined;
   }
 
-  async run<T>(kind: Operation, task: () => Promise<T>, accept: (value: T) => void,
+  async run<T>(kind: Operation, task: (signal: AbortSignal) => Promise<T>, accept: (value: T) => void,
     loading: (value: boolean) => void, fail: (failure: Failure) => void, refresh: () => void) {
     if (this.active) return;
     const token = ++this.generation;
     this.active = kind;
+    const controller = new AbortController();
+    if (kind === 'read') this.abortRead = () => controller.abort();
     loading(true);
     const current = () => token === this.generation;
     let resolved = false;
     try {
-      const value = await task();
+      const value = await task(controller.signal);
       if (!current()) return;
       resolved = true;
       const applied: unknown = accept(value);
@@ -43,6 +48,7 @@ export class Operations {
     } catch (error) {
       if (!current()) return;
       this.active = undefined;
+      this.abortRead = undefined;
       loading(false);
       if (resolved && kind === 'write') return refresh();
       fail({
@@ -56,6 +62,7 @@ export class Operations {
     }
     if (current()) {
       this.active = undefined;
+      this.abortRead = undefined;
       loading(false);
     }
   }

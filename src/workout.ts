@@ -384,3 +384,22 @@ export function formatTime(seconds: number) {
   const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
   return `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
 }
+
+export function indexExerciseCatalog(items: LibraryExercise[]) {
+  return {
+    names: items.map(item => ({ item, key: exerciseNameKey(item.name) })),
+    byId: new Map(items.map(item => [item.id, item])),
+    groups: new Set(items.map(item => item.muscleGroup)),
+  };
+}
+
+export function findExercises(catalog: ReturnType<typeof indexExerciseCatalog>, key: string, exclude?: number | null) {
+  const group = exclude == null ? undefined : catalog.byId.get(exclude)?.muscleGroup;
+  const preferred: LibraryExercise[] = [];
+  const other: LibraryExercise[] = [];
+  for (const row of catalog.names) {
+    if (row.item.id === exclude || !row.key.includes(key)) continue;
+    (group && row.item.muscleGroup === group ? preferred : other).push(row.item);
+  }
+  return preferred.length ? [...preferred, ...other] : other;
+}

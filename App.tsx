@@ -1,11 +1,13 @@
 import { Operations, type Operation, type Failure } from './src/operations';
+import { DraftWrites } from './src/draftWrites';
+import { findExercises, indexExerciseCatalog } from './src/workout';
 import { UnconfirmedWrite, WorkoutRuleError } from './src/storage';
 import { PlanReview } from './src/PlanReview';
 import type { Selection } from './src/planChanges';
-import { useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode, type Ref } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode, type Ref } from 'react';
 import {
   AccessibilityInfo, Alert, AppState, BackHandler, Image, Keyboard, KeyboardAvoidingView,
-  type LayoutChangeEvent, Platform, ScrollView, SectionList, StyleSheet, Switch, TextInput, useWindowDimensions, Vibration, View,
+  type LayoutChangeEvent, FlatList, Platform, ScrollView, SectionList, StyleSheet, Switch, TextInput, useWindowDimensions, Vibration, View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -50,19 +52,19 @@ import { CadenceGuide } from './src/CadenceGuide';
 import { FrequencyCalendar, PeriodOverview, RecordLabel, SessionSummary } from './src/ProgressViews';
 import { dayStart, durationText, historyGroup, volumeText } from './src/progress';
 import { ExerciseHistoryChart } from './src/ExerciseHistoryChart';
-import { RestTimer, useRestRemaining } from './src/RestTimer';
+import { RestCountdown, RestTimer, useRestRunning } from './src/RestTimer';
 import { CadenceError, addExercise, lastTraditionalSet, removeExtra, updateExtraRest } from './src/storage';
 import { canRemoveExtra, validateExtra, type ExtraInput } from './src/workout';
 import { colors, fonts, motion, radius, size, space, type } from './src/theme';
-import { saveExerciseNote, reorderExercises, setExerciseSkipped, removeSet, replaceExercise, type WorkoutReport, applyLoad, addSet, changeRest, classifyLibraryExercise, createLibraryExercise, archivePlan, restorePlan, deletePlan, discardPlanDraft, duplicatePlan, finishWorkout, listExerciseHistory, listHistory, listLibraryExercises, loadHistoryEntry, loadPlanDraft, loadPrevious, loadStatistics,
-  listRecentLibraryExerciseIds, loadWorkout, setAutoSequence, movePlanInObjective, assignPlan, reopenSet, saveObjective, savePlan, savePlanDraft, saveSet, stopMethodSet,
+import { saveExerciseNote, reorderExercises, setExerciseSkipped, removeSet, replaceExercise, type WorkoutReport, type HistoryIndexEntry, type WorkoutListReport, applyLoad, addSet, changeRest, classifyLibraryExercise, createLibraryExercise, archivePlan, restorePlan, deletePlan, discardPlanDraft, duplicatePlan, finishWorkout, historyPageSize, listExerciseHistory, listHistoryIndex, listLibraryExercises, loadHistoryDetail, loadHistoryEntry, loadHistoryPage, loadPlanDraft, loadPrevious, loadStatistics,
+  listRecentLibraryExerciseIds, loadWorkout, loadWorkoutStart, loadPlanActivity, loadArchivedPlans, setAutoSequence, movePlanInObjective, assignPlan, reopenSet, saveObjective, savePlan, savePlanDraft, saveSet, stopMethodSet,
   startWorkout } from './src/storage';
-import { canSkipExercise, nextSessionSet, sessionNavigation, canEditSets, canReplaceExercise, seriesCount, suggestPlan, type PlanActivity, loadTargets, circuitFor, DEFAULT_REST_SECONDS, MUSCLE_GROUPS, TEMPO_PHASES, exerciseNameKey, formatKg, formatSet, formatTempo, formatTime, isSetComplete, isSetPending, nextPlannedChange, nextTrainingSet, objectiveKey, parseSet, plannedSet, planValidationIssue, restAfterCircuitSet, validateSet, type CircuitExerciseDraft, type ExerciseDraft, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanBlockDraft, type PlanDraft, type Session,
+import { canSkipExercise, nextSessionSet, sessionNavigation, canEditSets, canReplaceExercise, seriesCount, suggestPlan, type PlanActivity, loadTargets, circuitFor, DEFAULT_REST_SECONDS, MUSCLE_GROUPS, TEMPO_PHASES, exerciseNameKey, formatKg, formatSet, formatTempo, isSetComplete, isSetPending, nextPlannedChange, nextTrainingSet, objectiveKey, parseSet, plannedSet, planValidationIssue, restAfterCircuitSet, validateSet, type CircuitExerciseDraft, type ExerciseDraft, type LibraryExercise, type MuscleGroup, type Objective, type Plan, type PlanBlockDraft, type PlanDraft, type Session,
   type SetInput, type SetValues, type TrainingSet, type WorkoutPeriod } from './src/workout';
 
 type Screen = 'archive' | 'home' | 'objective' | 'objectiveEditor' | 'editor' | 'active' | 'summary' | 'history' | 'detail'
   | 'statistics' | 'statisticsExercise';
-type Perform = <T>(task: () => Promise<T>, accept: (result: T) => void, kind?: Operation) => void;
+type Perform = <T>(task: (signal: AbortSignal) => Promise<T>, accept: (result: T) => void, kind?: Operation) => void;
 const restVibrationKey = 'anilho.rest-vibration';
 const periodOptions = [
   { value: 'all', label: 'Todo o histórico' },
@@ -98,7 +100,7 @@ export default function App() {
       <StatusBar style="light" />
       <SafeAreaView style={styles.safe}>
         <MotionSettings>
-          {loaded || fontError ? <WorkoutApp /> : <Copy style={styles.loading}>Carregando Anilhô…</Copy>}
+          <WorkoutApp fontsReady={loaded || !!fontError} />
         </MotionSettings>
       </SafeAreaView>
     </SafeAreaProvider>
@@ -114,7 +116,7 @@ function confirmLeave(leave: () => void) {
   ]);
 }
 
-function WorkoutApp() {
+function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   const { width } = useWindowDimensions();
   const [screen, setScreen] = useState<Screen>('home');
   const [blockedPlans, setBlockedPlans] = useState<string[]>([]);
@@ -128,13 +130,17 @@ function WorkoutApp() {
   const [editing, setEditing] = useState<Plan>();
   const [editorDraft, setEditorDraft] = useState<PlanDraft>();
   const [activity, setActivity] = useState<PlanActivity[]>([]);
+  const [activityReady, setActivityReady] = useState(false);
+  const [archived, setArchived] = useState<Awaited<ReturnType<typeof loadArchivedPlans>>>();
   const [last, setLast] = useState<LastWorkout>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [previous, setPrevious] = useState<Awaited<ReturnType<typeof loadPrevious>>>(() => new Map());
   const [reviewState, setReviewState] = useState<'open' | 'kept' | 'saved'>('open');
   const [reviewSelection, setReviewSelection] = useState<Selection>();
   const [summary, setSummary] = useState<WorkoutReport>();
-  const [history, setHistory] = useState<WorkoutReport[]>([]);
+  const [history, setHistory] = useState<HistoryIndexEntry[]>([]);
+  const [historyPages, setHistoryPages] = useState(1);
+  const [historyReports, setHistoryReports] = useState(() => new Map<number, WorkoutListReport>());
   const [historyRange, setHistoryRange] = useState<HistoryRange>({ period: 'all' });
   const [historyPlan, setHistoryPlan] = useState<number>();
   const [historyObjective, setHistoryObjective] = useState<string>();
@@ -177,6 +183,7 @@ function WorkoutApp() {
       return { data, references };
     }, ({ data, references }) => {
       hydrate(data);
+      setActivityReady(true);
       if (references) {
         setPrevious(references);
         setShowExercises(true);
@@ -187,7 +194,7 @@ function WorkoutApp() {
     });
   }
 
-  function run<T>(kind: Operation, task: () => Promise<T>, accept: (value: T) => void) {
+  function run<T>(kind: Operation, task: (signal: AbortSignal) => Promise<T>, accept: (value: T) => void) {
     function failure({ error, retry, cancel, current }: Failure) {
       if (error instanceof UnconfirmedWrite) {
         const retryCheck = () => { if (current()) run('write', error.verify, accept); };
@@ -226,12 +233,47 @@ function WorkoutApp() {
   };
 
   useEffect(() => {
-    run('open', loadWorkout, data => {
+    run('open', loadWorkoutStart, data => {
       hydrate(data);
       if (data.legacyWarning) Alert.alert('Importação indisponível', data.legacyWarning);
     });
     return () => operations.reset();
   }, []);
+
+  useEffect(() => {
+    const showingLibrary = (screen === 'home' && !session && !blockedSession) || screen === 'objective' || screen === 'archive';
+    if (!fontsReady || !allPlans || activityReady || busy || failed || restricted || !showingLibrary) return;
+    let current = true;
+    const idle = requestIdleCallback(() => {
+      if (!current || operations.busy) return;
+      void loadPlanActivity().then(items => {
+        if (!current) return;
+        setActivity(items);
+        setActivityReady(true);
+      }).catch(() => {});
+    });
+    return () => {
+      current = false;
+      cancelIdleCallback(idle);
+    };
+  }, [fontsReady, allPlans, activityReady, busy, failed, restricted, screen, session, blockedSession, operations]);
+
+  const detailOrigin = screen === 'detail' ? detail?.origin : undefined;
+  useEffect(() => {
+    if (screen !== 'detail') setDetail(undefined);
+    if (screen !== 'history' && detailOrigin !== 'history') {
+      setHistory([]);
+      setHistoryReports(new Map());
+    }
+    if (screen !== 'statistics' && screen !== 'statisticsExercise' && detailOrigin !== 'statistics') {
+      setStatistics(undefined);
+      setStatisticsExercise(undefined);
+    }
+    if (screen !== 'summary' && detailOrigin !== 'summary') {
+      setSummary(undefined);
+      setReviewSelection(undefined);
+    }
+  }, [screen, detailOrigin]);
 
   function leaveRecovery() {
     confirmLeave(() => {
@@ -334,8 +376,8 @@ function WorkoutApp() {
             const elapsed = entry.done === entry.total ? entry.endedAt - entry.startedAt : 0;
             return [{
               planId: entry.planId, lastAt: entry.endedAt,
-              duration: (prior?.duration ?? 0) + elapsed,
-              completed: (prior?.completed ?? 0) + Number(elapsed > 0),
+              duration: activityReady ? (prior?.duration ?? 0) + elapsed : 0,
+              completed: activityReady ? (prior?.completed ?? 0) + Number(elapsed > 0) : 0,
             }, ...current.filter(item => item.planId !== entry.planId)];
           });
         }
@@ -372,8 +414,10 @@ function WorkoutApp() {
   }
 
   function showHistory(calendar: boolean) {
-    perform(listHistory, (entries) => {
+    perform(listHistoryIndex, (entries) => {
       setHistory(entries);
+      setHistoryPages(1);
+      setHistoryReports(new Map());
       setHistoryRange(calendar ? { period: 'all', month: Date.now() } : { period: 'all' });
       setHistoryPlan(undefined);
       setHistoryObjective(undefined);
@@ -387,17 +431,22 @@ function WorkoutApp() {
 
   function changeStatisticsPeriod(period: Period) {
     const bounds = periodBounds(period);
-    perform(() => loadStatistics(bounds), (data) => {
+    perform(signal => loadStatistics(bounds, signal), (data) => {
       setStatistics(data);
       setStatisticsPeriod(period);
       setScreen('statistics');
     }, 'read');
   }
 
-  function openEntry(entry: WorkoutReport) {
-    perform(() => loadHistoryEntry(entry.id), (stored) => {
+  function openEntry(entry: Pick<WorkoutListReport, 'id'>) {
+    const currentSummary = screen === 'summary' && summary?.id === entry.id ? summary : undefined;
+    perform(async signal => {
+      if (!currentSummary) return loadHistoryDetail(entry.id, signal);
+      const stored = await loadHistoryEntry(entry.id);
+      return stored && { entry: currentSummary, session: stored };
+    }, (stored) => {
       if (!stored) return;
-      setDetail({ entry, session: stored, origin: screen === 'summary' || screen === 'statistics' ? screen : 'history' });
+      setDetail({ ...stored, origin: screen === 'summary' || screen === 'statistics' ? screen : 'history' });
       setScreen('detail');
     }, 'read');
   }
@@ -413,6 +462,8 @@ function WorkoutApp() {
     setEditingObjective(item);
     setScreen('objectiveEditor');
   }
+
+  if (!fontsReady) return <Copy style={styles.loading}>Carregando Anilhô…</Copy>;
 
   let content;
   if (restricted && screen === 'home') {
@@ -484,7 +535,9 @@ function WorkoutApp() {
       initialPeriod={statisticsPeriod} />;
   } else if (screen === 'history') {
     content = <WorkoutHistory range={historyRange} onRange={setHistoryRange} entries={history} planId={historyPlan} objective={historyObjective}
-      onPlan={setHistoryPlan} onObjective={setHistoryObjective} onBack={goBack} onOpen={openEntry} busy={busy || failed} />;
+      pages={historyPages} onPages={setHistoryPages} reports={historyReports} setReports={setHistoryReports}
+      onPlan={setHistoryPlan} onObjective={setHistoryObjective}
+      onBack={goBack} onOpen={openEntry} busy={busy || failed} />;
   } else if (screen === 'detail' && detail) {
     content = (
       <View style={styles.flex}>
@@ -525,7 +578,7 @@ function WorkoutApp() {
       </View>
     );
   } else if (screen === 'archive') {
-    content = <ArchivedPlans plans={allPlans!.filter(plan => plan.archivedAt !== null)}
+    content = <ArchivedPlans plans={archived?.plans ?? []} blockedPlans={archived?.blockedPlans ?? []}
       activity={activity} busy={busy || failed} onBack={goBack} onDuplicate={copyPlan}
       onRestore={plan => perform(() => restorePlan(plan.id), data => {
         updateLibrary(data);
@@ -544,7 +597,8 @@ function WorkoutApp() {
       onAssign={(id, destination) => perform(() => assignPlan(id, destination), updateLibrary)} />;
   } else {
     content = <Home blockedPlans={blockedPlans} blockedSession={blockedSession} objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
-      onArchived={() => { if (!operations.busy) setScreen('archive'); }} onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
+      onArchived={() => perform(loadArchivedPlans, data => { setArchived(data); setScreen('archive'); }, 'read')}
+      onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
       onStart={openWorkout} />;
   }
 
@@ -621,45 +675,76 @@ const quickPeriods = [
   { value: '90days', label: '90 dias' }, { value: 'all', label: 'Tudo' },
 ] as const;
 
-function WorkoutHistory({ entries, range, onRange, planId, objective, onPlan, onObjective, onBack, onOpen, busy }: {
-  entries: WorkoutReport[]; range: HistoryRange; onRange: (range: HistoryRange) => void;
+function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onPages, reports, setReports, onPlan, onObjective, onBack, onOpen, busy }: {
+  entries: HistoryIndexEntry[]; range: HistoryRange; onRange: (range: HistoryRange) => void;
   planId?: number; objective?: string; onPlan: (id?: number) => void;
-  onObjective: (name?: string) => void; onBack: () => void; onOpen: (entry: WorkoutReport) => void; busy: boolean;
+  pages: number; onPages: (count: number) => void;
+  reports: Map<number, WorkoutListReport>;
+  setReports: (update: (previous: Map<number, WorkoutListReport>) => Map<number, WorkoutListReport>) => void;
+  onObjective: (name?: string) => void; onBack: () => void; onOpen: (entry: WorkoutListReport) => void; busy: boolean;
 }) {
   const { width, fontScale } = useWindowDimensions();
   const [filters, setFilters] = useState(false);
-  const plans = new Map<number, string>();
-  const objectives = new Set<string>();
-  const sections = new Map<string, WorkoutReport[]>();
+  const [loadError, setLoadError] = useState(false);
+  const updateRange = (next: HistoryRange) => { onPages(1); onRange(next); setLoadError(false); };
+  const { planOptions, objectives } = useMemo(() => {
+    const plans = new Map<number, string>();
+    const objectives = new Set<string>();
+    for (const entry of entries) {
+      if (!plans.has(entry.planId)) plans.set(entry.planId, entry.name + ' · ' + (entry.objective || 'Sem objetivo'));
+      objectives.add(entry.objective);
+    }
+    const planOptions = [...plans].map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'));
+    return { planOptions, objectives };
+  }, [entries]);
+  const sections = new Map<string, WorkoutListReport[]>();
   const now = Date.now();
-  const matched: WorkoutReport[] = [];
+  const today = dayStart(now);
   const calendar = range.month !== undefined;
   const month = new Date(range.month ?? now);
-  const bounds = calendar
-    ? { start: new Date(month.getFullYear(), month.getMonth(), 1).getTime(), end: new Date(month.getFullYear(), month.getMonth() + 1, 1).getTime() }
-    : periodBounds(range.period);
-  for (const entry of entries) {
-    if (!plans.has(entry.planId)) plans.set(entry.planId, entry.name + ' · ' + (entry.objective || 'Sem objetivo'));
-    objectives.add(entry.objective);
-    if ((planId !== undefined && planId !== entry.planId) ||
-        (objective !== undefined && objective !== entry.objective)) continue;
-    matched.push(entry);
-    if (bounds && (entry.endedAt < bounds.start || entry.endedAt >= bounds.end)) continue;
-    if (range.day !== undefined && range.day !== dayStart(entry.endedAt)) continue;
+  const { calendarEntries, visible, count } = useMemo(() => {
+    const currentMonth = range.month === undefined ? undefined : new Date(range.month);
+    const bounds = currentMonth === undefined ? periodBounds(range.period, new Date(today)) : {
+      start: new Date(currentMonth.getFullYear(), currentMonth.getMonth(), 1).getTime(),
+      end: new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1, 1).getTime(),
+    };
+    const calendarEntries = entries.filter(entry =>
+      (planId === undefined || planId === entry.planId) && (objective === undefined || objective === entry.objective) &&
+      (!bounds || (entry.endedAt >= bounds.start && entry.endedAt < bounds.end)));
+    const matching = range.day === undefined ? calendarEntries : calendarEntries.filter(entry => dayStart(entry.endedAt) === range.day);
+    return { calendarEntries, visible: matching.slice(0, pages * historyPageSize), count: matching.length };
+  }, [entries, planId, objective, range, pages, today]);
+  const missing = useMemo(() => visible.filter(entry => !reports.has(entry.id)).slice(0, historyPageSize).map(entry => entry.id),
+    [visible, reports]);
+  useEffect(() => {
+    if (!missing.length || loadError) return;
+    const request = new AbortController();
+    void loadHistoryPage(missing, request.signal).then(result => {
+      if (request.signal.aborted) return;
+      if (result.length !== missing.length) {
+        setLoadError(true);
+        return;
+      }
+      setReports(previous => new Map([...previous, ...result.map(entry => [entry.id, entry] as const)]));
+    }).catch(() => { if (!request.signal.aborted) setLoadError(true); });
+    return () => request.abort();
+  }, [missing, loadError, setReports]);
+  for (const entry of visible) {
+    const report = reports.get(entry.id);
+    if (!report) continue;
     const title = calendar ? new Date(entry.endedAt).toLocaleDateString('pt-BR') : historyGroup(entry.endedAt, now);
     if (!sections.has(title)) sections.set(title, []);
-    sections.get(title)!.push(entry);
+    sections.get(title)!.push(report);
   }
-  const planOptions = [...plans].map(([value, label]) => ({ value, label }))
-    .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'));
-  const clear = () => { onPlan(undefined); onObjective(undefined); onRange({ period: 'all' }); };
+  const clear = () => { onPlan(undefined); onObjective(undefined); updateRange({ period: 'all' }); };
 
   return <View style={styles.flex}>
     <View style={styles.activeHeader}>
       <Button variant="ghost" iconOnly compact label="Voltar" icon={ArrowLeft} onPress={onBack} />
       <Heading style={[styles.sectionTitle, styles.flex]}>Histórico</Heading>
       <Button compact iconOnly={width / fontScale < 360} icon={calendar ? List : CalendarDays} label={calendar ? 'Lista' : 'Calendário'}
-        onPress={() => onRange(calendar ? { period: range.period } : { period: range.period, month: now })} />
+        onPress={() => updateRange(calendar ? { period: range.period } : { period: range.period, month: now })} />
     </View>
     <SectionList sections={[...sections].map(([title, data]) => ({ key: title, title, data }))}
       keyExtractor={entry => String(entry.id)} contentContainerStyle={styles.historyList}
@@ -669,28 +754,33 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, onPlan, on
           {quickPeriods.map(({ value, label }) => <Touch key={value} accessibilityRole="button"
             accessibilityState={{ selected: range.period === value }}
             style={({ pressed }) => [styles.choice, styles.flex, range.period === value && styles.activeRow, pressed && styles.pressed]}
-            onPress={() => onRange({ period: value })}>
+            onPress={() => updateRange({ period: value })}>
             <Copy style={range.period === value ? styles.selectedLabel : styles.numbers}>{label}</Copy>
           </Touch>)}
         </View>}
         <View style={styles.historyFilters}>
           <View style={styles.filterControl}>
             <FilterPicker label="Ficha" value={planId} options={[{ value: undefined, label: 'Todas as fichas' }, ...planOptions]}
-              onSelect={value => { onPlan(value); onRange({ ...range, day: undefined }); }} disabled={busy} />
+              onSelect={value => { onPlan(value); updateRange({ ...range, day: undefined }); }} disabled={busy} />
           </View>
           <View style={styles.filterControl}>
             <Copy>Objetivo</Copy>
             <Button compact label={objective === undefined ? 'Todos' : objective || 'Sem objetivo'} onPress={() => setFilters(true)} />
           </View>
         </View>
-        {calendar && <FrequencyCalendar entries={matched} month={month.getTime()} selected={range.day}
-          onMonth={value => onRange({ period: range.period, month: value })}
-          onSelect={day => onRange({ ...range, day })} />}
+        {calendar && <FrequencyCalendar entries={calendarEntries} month={month.getTime()} selected={range.day}
+          onMonth={value => updateRange({ period: range.period, month: value })}
+          onSelect={day => updateRange({ ...range, day })} />}
       </View> : undefined}
-      ListEmptyComponent={entries.length ? <View style={styles.group}>
+      ListEmptyComponent={count ? undefined : entries.length ? <View style={styles.group}>
         <Copy>Nenhum treino corresponde aos filtros.</Copy>
         <Button compact label="Limpar filtros" onPress={clear} />
       </View> : <GuideCard title="Seu primeiro registro">Finalize um treino para vê-lo aqui. Depois, toque nele para rever as cargas e repetições de cada série.</GuideCard>}
+      ListFooterComponent={loadError ? <View style={styles.group}>
+        <Copy accessibilityRole="alert">Não foi possível carregar os treinos.</Copy>
+        <Button label="Tentar novamente" onPress={() => setLoadError(false)} />
+      </View> : missing.length ? <Copy>Carregando treinos…</Copy>
+        : visible.length < count ? <Button label="Carregar mais treinos" disabled={busy} onPress={() => onPages(pages + 1)} /> : undefined}
       renderSectionHeader={({ section }) => <Heading style={[styles.sectionTitle, styles.historyMonth]}>{section.title}</Heading>}
       renderItem={({ item }) => <Touch accessibilityRole="button" disabled={busy}
         onPress={() => onOpen(item)} style={({ pressed }) => [styles.card, styles.objectiveCard, styles.historyItem, pressed && styles.pressed]}>
@@ -709,7 +799,7 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, onPlan, on
       {[undefined, ...objectives].map(value => <Touch key={value === undefined ? 'all' : 'name-' + value}
         accessibilityRole="radio" accessibilityState={{ checked: objective === value }}
         style={[styles.sheetItem, objective === value && styles.activeRow]}
-        onPress={() => { onObjective(value); onRange({ ...range, day: undefined }); setFilters(false); }}>
+        onPress={() => { onObjective(value); updateRange({ ...range, day: undefined }); setFilters(false); }}>
         <Copy style={[styles.flex, styles.strong]}>{value === undefined ? 'Todos os objetivos' : value || 'Sem objetivo'}</Copy>
         {objective === value && <Check size={18} color={colors.blueLight} />}
       </Touch>)}
@@ -722,10 +812,10 @@ function RecentSets({ libraryId, onUse }: { libraryId: number; onUse?: (values: 
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    let mounted = true;
-    void listExerciseHistory(libraryId, undefined, false).then(data => { if (mounted) setResult(data); })
-      .catch(() => { if (mounted) setFailed(true); });
-    return () => { mounted = false; };
+    const request = new AbortController();
+    void listExerciseHistory(libraryId, undefined, false, request.signal).then(data => { if (!request.signal.aborted) setResult(data); })
+      .catch(() => { if (!request.signal.aborted) setFailed(true); });
+    return () => request.abort();
   }, [libraryId, attempt]);
   if (failed) return <Button label="Tentar carregar novamente" onPress={() => { setFailed(false); setAttempt(attempt + 1); }} />;
   if (!result) return <Copy>Carregando histórico…</Copy>;
@@ -896,7 +986,8 @@ function PlanPreview({ plan, stats, close, onStart, busy, session }: {
   </LibrarySheet>;
 }
 
-function ArchivedPlans({ plans, activity, busy, onBack, onRestore, onDuplicate }: Pick<LibraryProps, 'plans' | 'activity' | 'busy'> & {
+function ArchivedPlans({ plans, blockedPlans, activity, busy, onBack, onRestore, onDuplicate }: Pick<LibraryProps, 'plans' | 'activity' | 'busy'> & {
+  blockedPlans: string[];
   onBack: () => void; onRestore: (plan: Plan) => void; onDuplicate: (id: number) => void;
 }) {
   const [preview, setPreview] = useState<Plan>();
@@ -906,7 +997,8 @@ function ArchivedPlans({ plans, activity, busy, onBack, onRestore, onDuplicate }
       <Heading style={[styles.sectionTitle, styles.flex]}>Fichas arquivadas</Heading>
     </View>
     <ScrollView contentContainerStyle={styles.libraryBody}>
-      {!plans.length && <Copy>Nenhuma ficha arquivada. Use o menu de uma ficha para arquivá-la.</Copy>}
+      {blockedPlans.map(message => <Copy key={message}>{message}</Copy>)}
+      {!plans.length && !blockedPlans.length && <Copy>Nenhuma ficha arquivada. Use o menu de uma ficha para arquivá-la.</Copy>}
       {plans.slice().sort((a, b) => b.archivedAt! - a.archivedAt!).map(plan =>
         <View key={plan.id} style={styles.card}>
           <Heading style={styles.sectionTitle}>{plan.name}</Heading>
@@ -1268,11 +1360,11 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
   const [saving, setSaving] = useState(false);
   const creating = useRef(false);
   const key = exerciseNameKey(query);
-  const group = replacing && items?.find(item => item.id === replacing.libraryId)?.muscleGroup;
-  const named = items?.filter(item => item.id !== replacing?.libraryId && exerciseNameKey(item.name).includes(key));
-  if (group) named?.sort((a, b) => Number(b.muscleGroup === group) - Number(a.muscleGroup === group));
-  const matches = named?.filter(item => !filter || item.muscleGroup === filter);
-  const groups = (Object.keys(MUSCLE_GROUPS) as MuscleGroup[]).filter(group => items?.some(item => item.muscleGroup === group));
+  const catalog = useMemo(() => items && indexExerciseCatalog(items), [items]);
+  const excluded = replacing?.libraryId;
+  const named = useMemo(() => catalog && findExercises(catalog, key, excluded), [catalog, key, excluded]);
+  const groups = useMemo(() => (Object.keys(MUSCLE_GROUPS) as MuscleGroup[]).filter(group => catalog?.groups.has(group)), [catalog]);
+  const matches = useMemo(() => filter ? named?.filter(item => item.muscleGroup === filter) : named, [named, filter]);
 
   useEffect(() => {
     let current = true;
@@ -1350,10 +1442,17 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
     }
   }
 
-  const recentItems = replacing || key || filter ? [] : recent.flatMap((id) => items?.find((item) => item.id === id) ?? []);
+  const showRecent = !replacing && !key && !filter;
+  const recentItems = useMemo(() => showRecent ? recent.flatMap(id => catalog?.byId.get(id) ?? []) : [],
+    [showRecent, recent, catalog]);
+  const results = useMemo(() => {
+    const shown = new Set(recentItems.map(item => item.id));
+    return matches?.filter(item => !shown.has(item.id));
+  }, [matches, recentItems]);
+  const selectedOrder = useMemo(() => new Map(selected.map((item, index) => [item.id, index])), [selected]);
   function exerciseRow(item: LibraryExercise) {
-    const order = selected.findIndex(({ id }) => id === item.id);
-    const checked = order >= 0;
+    const order = selectedOrder.get(item.id);
+    const checked = order !== undefined;
     return <View key={item.id} style={[styles.pickerRow, checked && styles.activeRow]}>
       <Touch accessibilityRole={multiple ? 'checkbox' : 'button'}
         accessibilityLabel={replacing ? "Substituir por " + item.name : multiple ? item.name : `Adicionar ${item.name}`}
@@ -1361,7 +1460,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
         style={({ pressed }) => [styles.flex, styles.pickerSelection, pressed && styles.pressed]}
         onPress={() => select(item)}>
         <View style={styles.referenceRow}>
-          {multiple && <View style={[styles.pickIndex, checked && styles.activeRow]}><Copy style={styles.blue}>{checked ? order + 1 : ''}</Copy></View>}
+          {multiple && <View style={[styles.pickIndex, checked && styles.activeRow]}><Copy style={styles.blue}>{order === undefined ? '' : order + 1}</Copy></View>}
           <Copy style={[styles.strong, styles.flex]}>{item.name}</Copy>
         </View>
         {item.muscleGroup && <Copy>{MUSCLE_GROUPS[item.muscleGroup]}</Copy>}
@@ -1382,7 +1481,9 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
             {replacing ? 'Substituir exercício' : form ? form.id === undefined ? 'Cadastrar exercício' : 'Definir grupo muscular' : 'Biblioteca de exercícios'}
           </Heading>
         </View>
-        <ScrollView style={styles.flex} contentContainerStyle={styles.home} keyboardShouldPersistTaps="handled">
+        <FlatList style={styles.flex} contentContainerStyle={styles.home} keyboardShouldPersistTaps="handled"
+          data={form ? [] : results} keyExtractor={item => String(item.id)}
+          renderItem={({ item }) => exerciseRow(item)} ListHeaderComponent={<View style={styles.group}>
           {form ? <>
             {form.id === undefined ? <View>
               <Copy style={styles.label}>Nome do exercício</Copy>
@@ -1442,11 +1543,8 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
               Keyboard.dismiss();
               setForm({ name: query.trim() });
             }} />}
-          {!!matches?.length && <View style={styles.group}>
-            {matches.filter((item) => !recentItems.some(({ id }) => id === item.id)).map(exerciseRow)}
-          </View>}
           </>}
-        </ScrollView>
+          </View>} />
         {multiple && !form && <View style={styles.footer}>
           {!!selected.length && <ScrollView horizontal keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}
             contentContainerStyle={styles.filters}>
@@ -1464,7 +1562,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
 
 function Statistics({ data, period, busy, onPeriod, onBack, onSelect, onCalendar, onOpen }: {
   onCalendar: () => void;
-  onOpen: (entry: WorkoutReport) => void;
+  onOpen: (entry: WorkoutListReport) => void;
   data: Awaited<ReturnType<typeof loadStatistics>>;
   period: Period;
   busy: boolean;
@@ -1531,15 +1629,20 @@ function ExerciseHistory({ exercise, onBack, backLabel = 'Voltar à biblioteca',
   const { entries, record } = history ?? {};
   const [loadError, setLoadError] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const sections = useMemo(() => [
+    { key: 'notes', title: history?.notes.length ? 'Observações' : '', data: history?.notes ?? [] },
+    { key: 'sessions', title: '', data: history?.entries ?? [] },
+  ], [history]);
+  type Row = NonNullable<typeof history>['notes'][number] | NonNullable<typeof history>['entries'][number];
 
   useEffect(() => {
-    let current = true;
-    void listExerciseHistory(exercise.id, periodBounds(period)).then((result) => {
-      if (current) setHistory(result);
+    const request = new AbortController();
+    void listExerciseHistory(exercise.id, periodBounds(period), true, request.signal).then((result) => {
+      if (!request.signal.aborted) setHistory(result);
     }).catch(() => {
-      if (current) setLoadError(true);
+      if (!request.signal.aborted) setLoadError(true);
     });
-    return () => { current = false; };
+    return () => request.abort();
   }, [exercise.id, attempt, period]);
 
   return <View style={styles.flex}>
@@ -1547,45 +1650,64 @@ function ExerciseHistory({ exercise, onBack, backLabel = 'Voltar à biblioteca',
       <Button iconOnly compact label={backLabel} icon={ArrowLeft} onPress={onBack} />
       <Heading style={styles.sectionTitle}>Histórico</Heading>
     </View>
-    <ScrollView style={styles.flex} contentContainerStyle={styles.home}>
-      <Heading style={styles.sectionTitle}>{exercise.name}</Heading>
-      <FilterPicker label="Período" options={periodOptions} value={period} onSelect={(value) => {
-        if (value === period) return;
-        setHistory(undefined);
-        setLoadError(false);
-        setPeriod(value);
-      }} />
-      {loadError && <>
-        <Copy style={styles.error} accessibilityRole="alert">Não foi possível abrir o histórico.</Copy>
-        <Button label="Tentar novamente" onPress={() => { setLoadError(false); setAttempt(attempt + 1); }} />
-      </>}
-      {!entries && !loadError && <Copy>Carregando histórico…</Copy>}
-      {entries?.length === 0 && <Copy>Nenhuma série tradicional concluída em treinos finalizados neste período.</Copy>}
-      {record && <View style={styles.card}>
-        <Heading style={styles.sectionTitle}>{period === 'all' ? 'Recorde de carga' : 'Maior carga no período'}</Heading>
-        <Copy>{formatSet(record)}</Copy>
-        <Copy>{formatDate(record.endedAt)}</Copy>
+    <SectionList<Row> style={styles.flex} contentContainerStyle={styles.home}
+      sections={sections} stickySectionHeadersEnabled={false}
+      keyExtractor={item => 'sets' in item ? String(item.id) : item.id + ':' + item.exerciseId}
+      renderSectionHeader={({ section }) => section.title ? <Heading style={styles.sectionTitle}>{section.title}</Heading> : null}
+      ListHeaderComponent={<View style={styles.group}>
+        <Heading style={styles.sectionTitle}>{exercise.name}</Heading>
+        <FilterPicker label="Período" options={periodOptions} value={period} onSelect={(value) => {
+          if (value === period) return;
+          setHistory(undefined);
+          setLoadError(false);
+          setPeriod(value);
+        }} />
+        {loadError && <>
+          <Copy style={styles.error} accessibilityRole="alert">Não foi possível abrir o histórico.</Copy>
+          <Button label="Tentar novamente" onPress={() => { setLoadError(false); setAttempt(attempt + 1); }} />
+        </>}
+        {!entries && !loadError && <Copy>Carregando histórico…</Copy>}
+        {entries?.length === 0 && <Copy>Nenhuma série tradicional concluída em treinos finalizados neste período.</Copy>}
+        {record && <View style={styles.card}>
+          <Heading style={styles.sectionTitle}>{period === 'all' ? 'Recorde de carga' : 'Maior carga no período'}</Heading>
+          <Copy>{formatSet(record)}</Copy>
+          <Copy>{formatDate(record.endedAt)}</Copy>
+        </View>}
+        {!!entries?.length && <ExerciseHistoryChart entries={entries} formatDate={formatDate} />}
       </View>}
-      {!!entries?.length && <ExerciseHistoryChart entries={entries} formatDate={formatDate} />}
-      {!!history?.notes.length && <>
-        <Heading style={styles.sectionTitle}>Observações</Heading>
-        {history.notes.map(item => <View key={item.id + ':' + item.exerciseId} style={styles.card}>
-          <Copy style={styles.strong}>{item.name} · {formatDate(item.endedAt)}</Copy>
-          <ExerciseNote text={item.note} />
-        </View>)}
-      </>}
-      {entries?.map((entry) => <View key={entry.id} style={styles.card}>
-        <Heading style={styles.sectionTitle}>{entry.name}</Heading>
-        <Copy>{formatDate(entry.endedAt)}</Copy>
-        {entry.sets.map((set) => <Copy key={set.id}>Série {set.number} · {formatSet(set)}</Copy>)}
-      </View>)}
-    </ScrollView>
+      renderItem={({ item }) => 'sets' in item ? <View style={styles.card}>
+        <Heading style={styles.sectionTitle}>{item.name}</Heading>
+        <Copy>{formatDate(item.endedAt)}</Copy>
+        {item.sets.map(set => <Copy key={set.id}>Série {set.number} · {formatSet(set)}</Copy>)}
+      </View> : <View style={styles.card}>
+        <Copy style={styles.strong}>{item.name} · {formatDate(item.endedAt)}</Copy>
+        <ExerciseNote text={item.note} />
+      </View>}
+    />
   </View>;
 }
 
 type ExerciseSelection = { libraryId: number; name: string };
 
-function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, objectives, busy, recovering, onBack, onSaveDraft, onDiscardDraft, onSave }: {
+const EditorBlockHeader = memo(function EditorBlockHeader({ block, title, index, open, busy, toggle }: {
+  block: EditorBlock; title: string; index: number; open: boolean; busy: boolean; toggle: (key?: number) => void;
+}) {
+  const summary = open ? undefined : block.kind === 'exercise' ? exerciseSummary(block.exercise)
+    : [block.rounds + ' voltas', block.exercises.length + ' estações', (block.rest || DEFAULT_REST_SECONDS) + ' s'].join(' · ');
+  return <Touch accessibilityRole="button" accessibilityState={{ expanded: open }}
+    style={({ pressed }) => [styles.tableTitle, styles.planPreviewToggle, pressed && styles.pressed]}
+    disabled={busy} onPress={() => toggle(open ? undefined : block.key)}>
+    <View style={[styles.flex, styles.preview]}>
+      <Heading style={styles.sectionTitle}>{index + 1}. {title}</Heading>
+      {!open && <Copy>{summary}</Copy>}
+      {!open && block.kind === 'circuit' && <Copy numberOfLines={2}>{block.exercises.map(item => item.name).join(' · ')}</Copy>}
+    </View>
+    <ChevronDown color={colors.blueLight} size={22} accessible={false}
+      style={open ? { transform: [{ rotate: '180deg' }] } : undefined} />
+  </Touch>;
+});
+
+function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, objectives, busy: externalBusy, recovering, onBack, onSaveDraft, onDiscardDraft, onSave }: {
   plans: Plan[]; activity: PlanActivity[]; plan?: Plan; initialObjective?: string; initialDraft?: PlanDraft; recovering: boolean; objectives: string[]; busy: boolean;
   onBack: () => void; onSaveDraft: (draft: PlanDraft) => Promise<void>; onDiscardDraft: () => void; onSave: (draft: PlanDraft) => void;
 }) {
@@ -1634,11 +1756,11 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
   const [error, setError] = useState<NonNullable<ReturnType<typeof planValidationIssue>>>();
   const editorScroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const scrollTarget = useRef<number | undefined>(undefined);
-  function showBlock(key?: number) {
+  const showBlock = useCallback((key?: number) => {
     Keyboard.dismiss();
     scrollTarget.current = key;
     setExpanded(key);
-  }
+  }, []);
   function revealBlock(key: number, y: number) {
     if (scrollTarget.current !== key) return;
     scrollTarget.current = undefined;
@@ -1651,21 +1773,36 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
   const [methodKey, setMethodKey] = useState<number>();
   const [creatingObjective, setCreatingObjective] = useState(false);
   const [draftStatus, setDraftStatus] = useState<'saving' | 'saved' | 'error'>();
+  const [settling, setSettling] = useState(false);
+  const settlingRef = useRef(false);
+  const busy = externalBusy || settling;
   const draft = useMemo(() => ({ name, objective, blocks }), [name, objective, blocks]);
   const queuedDraft = useRef(draft);
-  const pendingDraft = useRef<Promise<boolean> | undefined>(undefined);
+  const [draftWrites] = useState(() => new DraftWrites());
+  const uncertain = useRef<{ draft: PlanDraft; verify: () => Promise<void> }>(undefined);
 
   function persistDraft() {
     queuedDraft.current = draft;
     setDraftStatus('saving');
-    const write = onSaveDraft(draft).then(() => {
-      if (pendingDraft.current === write) setDraftStatus('saved');
-      return true;
-    }).catch(() => {
-      if (pendingDraft.current === write) setDraftStatus('error');
-      return false;
+    const write = draftWrites.submit(async () => {
+      let verifying = uncertain.current?.draft;
+      try {
+        if (uncertain.current) {
+          await uncertain.current.verify();
+          uncertain.current = undefined;
+          if (verifying === draft) return;
+        }
+        verifying = draft;
+        await onSaveDraft(draft);
+      } catch (error) {
+        uncertain.current = error instanceof UnconfirmedWrite && verifying
+          ? { draft: verifying, verify: error.verify } : undefined;
+        throw error;
+      }
     });
-    pendingDraft.current = write;
+    void write.then(saved => {
+      if (queuedDraft.current === draft) setDraftStatus(saved ? 'saved' : 'error');
+    });
     return write;
   }
 
@@ -1701,14 +1838,23 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
 
   function leave() {
     if (recovering) return onBack();
-    if (busy || picker) return;
+    if (busy || settlingRef.current || picker) return;
     Keyboard.dismiss();
-    const write = draft !== queuedDraft.current ? persistDraft() : pendingDraft.current;
-    if (!write) return onBack();
-    void write.then((saved) => {
-      if (pendingDraft.current !== write) return;
+    if (draft !== queuedDraft.current) void persistDraft();
+    afterDrafts(saved => {
       if (saved) onBack();
-      else confirmLeave(() => { if (pendingDraft.current === write) onBack(); });
+      else confirmLeave(onBack);
+    });
+  }
+
+  function afterDrafts(action: (saved: boolean) => void) {
+    if (settlingRef.current) return;
+    settlingRef.current = true;
+    setSettling(true);
+    void draftWrites.wait().then(saved => {
+      settlingRef.current = false;
+      setSettling(false);
+      action(saved);
     });
   }
 
@@ -1716,7 +1862,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
     Keyboard.dismiss();
     Alert.alert('Descartar rascunho?', 'As alterações desta edição serão descartadas.', [
       { text: 'Continuar editando', style: 'cancel' },
-      { text: 'Descartar', style: 'destructive', onPress: onDiscardDraft },
+      { text: 'Descartar', style: 'destructive', onPress: () => afterDrafts(onDiscardDraft) },
     ]);
   }
 
@@ -1800,7 +1946,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
       return;
     }
     Keyboard.dismiss();
-    onSave(draft);
+    afterDrafts(() => onSave(draft));
   }
 
   const orderedCircuit = blocks.find((block): block is EditorBlock & CircuitEditorBlock =>
@@ -1873,19 +2019,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
           const label = block.kind === 'circuit' ? `Circuito ${++circuitNumber}` : `Exercício ${index + 1}`;
           const open = expanded === block.key;
           const title = block.kind === 'exercise' ? block.exercise.name : label;
-          const summary = block.kind === 'exercise' ? exerciseSummary(block.exercise)
-            : [block.rounds + ' voltas', block.exercises.length + ' estações', (block.rest || DEFAULT_REST_SECONDS) + ' s'].join(' · ');
-          const header = <Touch accessibilityRole="button" accessibilityState={{ expanded: open }}
-            style={({ pressed }) => [styles.tableTitle, styles.planPreviewToggle, pressed && styles.pressed]}
-            disabled={busy} onPress={() => showBlock(open ? undefined : block.key)}>
-            <View style={[styles.flex, styles.preview]}>
-              <Heading style={styles.sectionTitle}>{index + 1}. {title}</Heading>
-              {!open && <Copy>{summary}</Copy>}
-              {!open && block.kind === 'circuit' && <Copy numberOfLines={2}>{block.exercises.map(item => item.name).join(' · ')}</Copy>}
-            </View>
-            <ChevronDown color={colors.blueLight} size={22} accessible={false}
-              style={open ? { transform: [{ rotate: '180deg' }] } : undefined} />
-          </Touch>;
+          const header = <EditorBlockHeader block={block} title={title} index={index} open={open} busy={busy} toggle={showBlock} />;
           const card = {
             style: [styles.card, open && styles.openCard],
             onLayout: (event: LayoutChangeEvent) => revealBlock(block.key, event.nativeEvent.layout.y),
@@ -2396,8 +2530,8 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
   const undoDelay = useActionTimeout(6000);
   const compactWorkout = width < 360 || fontScale > 1.3 || height < 650;
   const rest = session.rest;
-  const restMs = useRestRemaining(rest);
-  const shortPause = !!rest?.short && restMs > 0;
+  const restRunning = useRestRunning(rest);
+  const shortPause = !!rest?.short && restRunning;
   const firstPending = nextSessionSet(session);
   const skipped = session.exercises.filter(item => item.skipped);
   const [options, setOptions] = useState(false);
@@ -2456,7 +2590,6 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     return () => { mounted = false; };
   }, []);
   const deadline = rest && 'endsAt' in rest ? rest.endsAt : undefined;
-  const restRunning = restMs > 0;
   useEffect(() => {
     if (deadline === undefined) {
       observedRest.current = undefined;
@@ -2781,7 +2914,14 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
           perform(() => replaceExercise(session.id, selected, item.id, exercise.note), result => {
             update(result.session);
             setRemoved(undefined);
-            setPrevious(result.previous);
+            const references = new Map(previous);
+            if (exercise.libraryId !== null && !result.session.exercises.some(e => e.libraryId === exercise.libraryId)) {
+              references.delete(exercise.libraryId);
+            }
+            const reference = result.previous.get(item.id);
+            if (reference) references.set(item.id, reference);
+            else references.delete(item.id);
+            setPrevious(references);
             function clearRows<T>(values: Record<number, T>) {
               const remaining = { ...values };
               for (const set of rows) delete remaining[set.id];
@@ -2796,7 +2936,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
       {consulting && exercise.libraryId !== null &&
         <LibrarySheet title={exercise.name} close={() => setConsulting(false)}
           footer={<Button primary label="Voltar à série" onPress={() => setConsulting(false)} />}>
-          {restRunning && <Copy style={styles.blue}>{shortPause ? 'Pausa curta' : 'Descanso'} · {formatTime(Math.ceil(restMs / 1000))}</Copy>}
+          {rest && <RestCountdown rest={rest} />}
           <RecentSets libraryId={exercise.libraryId} onUse={row && !shortPause && !rowStep && !busy ? values => {
             editValues(row, { kg: formatKg(values.grams), reps: String(values.reps) });
             setConsulting(false);
@@ -3155,7 +3295,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
             disabled={busy} onPress={() => reopen(undoSet, undo)} />
         </View>}
         {timerVisible && <View>
-          <RestTimer key={rest.source} rest={rest} ms={restMs} preview={nextDuringRest} busy={busy}
+          <RestTimer key={rest.source} rest={rest} preview={nextDuringRest} busy={busy}
             onAction={(action) => perform(() => changeRest(session.id, rest.source, action), update)} />
         </View>}
         {!showExercises && !shortPause && actionContext && !(compactWorkout && restRunning) &&

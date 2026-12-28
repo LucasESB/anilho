@@ -7,6 +7,7 @@ import GripVertical from 'lucide-react-native/icons/grip-vertical';
 import Check from 'lucide-react-native/icons/check';
 import { Panel, Button, Copy, Heading } from './ui';
 import { colors, space, size, type } from './theme';
+import { reorderWindow } from './reorderWindow';
 
 type Drag = {
   from: number; to: number; startY: number; pageY: number; initialOffset: number;
@@ -24,7 +25,18 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
   const drag = useRef<Drag | null>(null);
   const translation = useRef(new Animated.Value(0)).current;
   const [moving, setMoving] = useState<{ from: number; to: number }>();
+  const [window, setWindow] = useState(() => reorderWindow(items.length, height, 0, 0));
   const limit = items.length - 1;
+
+  function updateWindow() {
+    const next = reorderWindow(items.length, height, offset.current, viewport.current);
+    setWindow(current => current.start === next.start && current.end === next.end ? current : next);
+  }
+
+  useEffect(() => {
+    const next = reorderWindow(items.length, height, offset.current, viewport.current);
+    setWindow(next);
+  }, [items.length, height]);
 
   function move(from: number, to: number) {
     if (from === to || to < 0 || to > limit) return;
@@ -63,6 +75,7 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
       if (y === offset.current) return;
       offset.current = y;
       scroll.current?.scrollTo({ y, animated: false });
+      updateWindow();
       track(d.pageY);
     }, 24);
     return () => clearInterval(interval);
@@ -79,20 +92,34 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
     }
   }
 
+  const indices = Array.from({ length: Math.max(0, Math.min(window.end, items.length) - window.start) },
+    (_, index) => window.start + index);
+  if (active !== undefined && !indices.includes(active) && active < items.length) {
+    // Keep the native responder mounted while automatic scrolling passes its original cell.
+    indices.push(active);
+    indices.sort((a, b) => a - b);
+  }
+
   return <Panel animationType="slide" onRequestClose={onClose}>
     <SafeAreaView style={styles.screen}>
       <Heading style={styles.heading}>{title}</Heading>
       <Copy>Arraste pela alça ou use as setas.{!onSave && ' A ordem é salva no rascunho.'}</Copy>
       <ScrollView ref={scroll} scrollEnabled={!moving} removeClippedSubviews={false}
-        onLayout={event => { viewport.current = event.nativeEvent.layout.height; }}
+        onLayout={event => { viewport.current = event.nativeEvent.layout.height; updateWindow(); }}
         scrollEventThrottle={16} onScroll={event => {
-          if (!drag.current) offset.current = event.nativeEvent.contentOffset.y;
+          if (!drag.current) {
+            offset.current = event.nativeEvent.contentOffset.y;
+            updateWindow();
+          }
         }}>
-        {items.map(({ key, name, status, details }, index) => {
+        <View style={{ height: items.length * height }}>
+        {indices.map(index => {
+          const { key, name, status, details } = items[index];
           const held = moving?.from === index;
           const shift = !moving ? 0 : index > moving.from && index <= moving.to ? -height
             : index < moving.from && index >= moving.to ? height : 0;
-          return <Animated.View key={key} style={{ height, paddingVertical: 3, zIndex: held ? 1 : 0,
+          return <Animated.View key={key} style={{ position: 'absolute', top: index * height, left: 0, right: 0,
+            height, paddingVertical: 3, zIndex: held ? 1 : 0,
             transform: [{ translateY: held ? translation : shift }] }}>
             <View style={[styles.row, held && styles.active]}>
               <View style={styles.grip} onStartShouldSetResponder={() => !drag.current}
@@ -120,6 +147,7 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
             </View>
           </Animated.View>;
         })}
+        </View>
       </ScrollView>
       {onSave ? <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
         <Button compact label="Cancelar" disabled={!!moving} onPress={onClose} />
