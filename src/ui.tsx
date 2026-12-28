@@ -1,0 +1,170 @@
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react';
+import {
+  AccessibilityInfo, ActivityIndicator, Animated, Easing, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View,
+  type PressableProps, type StyleProp, type TextProps, type TextStyle, type ViewStyle,
+} from 'react-native';
+import type { LucideIcon } from 'lucide-react-native';
+import { colors, motion, radius, size, space, type } from './theme';
+
+const ReducedMotion = createContext(true);
+
+// Give users who need extra reading time a longer opportunity to undo.
+export function useActionTimeout(base: number) {
+  const [delay, setDelay] = useState(base);
+  useEffect(() => {
+    let mounted = true;
+    const update = (reader: boolean) => {
+      if (!mounted) return;
+      const minimum = reader ? Math.max(base, 15000) : base;
+      setDelay(minimum);
+      if (Platform.OS === 'android') {
+        void AccessibilityInfo.getRecommendedTimeoutMillis(minimum).then(value => {
+          if (mounted) setDelay(Math.max(minimum, value));
+        }).catch(() => {});
+      }
+    };
+    void AccessibilityInfo.isScreenReaderEnabled().then(update).catch(() => {});
+    const subscription = AccessibilityInfo.addEventListener('screenReaderChanged', update);
+    return () => { mounted = false; subscription.remove(); };
+  }, [base]);
+  return delay;
+}
+
+export function MotionSettings({ children }: { children: ReactNode }) {
+  const [reduced, setReduced] = useState(true);
+  useEffect(() => {
+    let mounted = true;
+    void AccessibilityInfo.isReduceMotionEnabled().then(value => {
+      if (mounted) setReduced(value);
+    }).catch(() => {});
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduced);
+    return () => { mounted = false; subscription.remove(); };
+  }, []);
+  return <ReducedMotion.Provider value={reduced}>{children}</ReducedMotion.Provider>;
+}
+
+export function Panel({ animationType, ...props }: ComponentProps<typeof Modal>) {
+  const reduced = useContext(ReducedMotion);
+  return <Modal {...props} animationType={reduced ? 'none' : animationType} />;
+}
+
+export function Reveal({ children, style, duration = motion.expand }: {
+  children: ReactNode; style?: StyleProp<ViewStyle>; duration?: number;
+}) {
+  const reduced = useContext(ReducedMotion);
+  const opacity = useRef(new Animated.Value(reduced ? 1 : 0.55)).current;
+  useEffect(() => {
+    if (reduced) {
+      opacity.setValue(1);
+      return;
+    }
+    const animation = Animated.timing(opacity, {
+      toValue: 1, duration, easing: Easing.out(Easing.ease), useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [reduced, duration, opacity]);
+  return <Animated.View style={[style, { opacity }]}>{children}</Animated.View>;
+}
+
+export function Copy({ children, style, ...props }: TextProps) {
+  return <Text {...props} style={[styles.copy, style]}>{children}</Text>;
+}
+
+export function Heading({ children, style }: { children: ReactNode; style?: StyleProp<TextStyle> }) {
+  return <Text accessibilityRole="header" style={[styles.heading, style]}>{children}</Text>;
+}
+
+export function Field({ style, onFocus, onBlur, ...props }: ComponentProps<typeof TextInput>) {
+  const [focused, setFocused] = useState(false);
+  return <TextInput selectionColor={colors.blueLight} {...props}
+    onFocus={event => { setFocused(true); onFocus?.(event); }}
+    onBlur={event => { setFocused(false); onBlur?.(event); }}
+    style={[style, focused && styles.focus]} />;
+}
+
+export function Touch({ style, onBlur, onFocus, ...props }: PressableProps) {
+  const [focused, setFocused] = useState(false);
+  return <Pressable {...props}
+    onFocus={event => { setFocused(true); onFocus?.(event); }}
+    onBlur={event => { setFocused(false); onBlur?.(event); }}
+    style={state => [typeof style === 'function' ? style(state) : style,
+      state.pressed && props.accessibilityRole && typeof style !== 'function' && styles.pressed, focused && styles.focus]} />;
+}
+
+type ButtonProps = {
+  label: string; accessibilityLabel?: string; onPress: () => void; icon?: LucideIcon;
+  primary?: boolean; compact?: boolean; iconOnly?: boolean; disabled?: boolean; busy?: boolean;
+  variant?: 'secondary' | 'outline' | 'ghost' | 'danger' | 'destructive';
+  selected?: boolean; expanded?: boolean; style?: StyleProp<ViewStyle>;
+};
+
+export function Button({ label, accessibilityLabel = label, onPress, icon: Icon, primary = false, compact = false,
+  iconOnly = false, disabled = false, busy = false, selected, expanded, variant = 'secondary', style }: ButtonProps) {
+  const inactive = disabled || busy;
+  const destructive = variant === 'destructive';
+  const tone = disabled && !busy ? colors.muted : primary || destructive ? colors.canvas
+    : variant === 'danger' ? colors.error : variant === 'outline' || variant === 'ghost' ? colors.blueLight : colors.text;
+  return <Touch accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+    accessibilityState={{ disabled: inactive, busy, selected, expanded }} disabled={inactive} onPress={onPress}
+    style={({ pressed }) => [
+      styles.button, compact && styles.compact, iconOnly && styles.icon,
+      (variant === 'ghost' || variant === 'danger') && styles.ghost,
+      variant === 'outline' && styles.outline,
+      primary && styles.primary, destructive && styles.destructive,
+      disabled && !busy && styles.disabled,
+      pressed && { backgroundColor: primary ? colors.bluePressed : destructive ? colors.errorPressed : colors.pressed },
+      style,
+    ]}>
+    {busy ? <ActivityIndicator size="small" color={tone} accessible={false} />
+      : Icon && <Icon size={20} color={tone} accessible={false} />}
+    {!iconOnly && <Text style={[styles.buttonLabel, compact && type.label, selected && styles.selected, { color: tone }]}>{label}</Text>}
+  </Touch>;
+}
+
+export function Progress({ done, total, label = 'Progresso do treino', valueText }: {
+  done: number; total: number; label?: string; valueText?: string;
+}) {
+  const reduced = useContext(ReducedMotion);
+  const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
+  const value = useRef(new Animated.Value(ratio)).current;
+  useEffect(() => {
+    if (reduced) {
+      value.setValue(ratio);
+      return;
+    }
+    const animation = Animated.timing(value, {
+      toValue: ratio, duration: motion.feedback, easing: Easing.out(Easing.ease), useNativeDriver: false,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [reduced, value, ratio]);
+  return <View accessible accessibilityRole="progressbar" accessibilityLabel={label}
+    accessibilityValue={{ min: 0, max: total, now: done, text: valueText ?? done + ' de ' + total }}
+    style={styles.track}>
+    <Animated.View style={[styles.fill, { width: value.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }) }]} />
+  </View>;
+}
+
+const styles = StyleSheet.create({
+  copy: { ...type.small, color: colors.muted },
+  heading: { ...type.h2, color: colors.text, flexShrink: 1 },
+  pressed: { backgroundColor: colors.pressed },
+  focus: { outlineWidth: 2, outlineColor: colors.blueLight, outlineOffset: 2 },
+  button: {
+    minHeight: size.control, minWidth: size.touch, paddingHorizontal: space.lg, paddingVertical: space.md,
+    backgroundColor: colors.raised, borderRadius: radius.button, flexDirection: 'row',
+    gap: space.sm, alignItems: 'center', justifyContent: 'center', flexShrink: 1,
+  },
+  compact: { minHeight: size.touch, paddingHorizontal: space.md, paddingVertical: space.sm },
+  icon: { width: size.touch, paddingHorizontal: 0, flexShrink: 0 },
+  ghost: { backgroundColor: 'transparent' },
+  outline: { backgroundColor: 'transparent', borderWidth: 1, borderColor: colors.blue },
+  primary: { backgroundColor: colors.blue },
+  destructive: { backgroundColor: colors.error },
+  disabled: { backgroundColor: colors.raised, borderColor: colors.border },
+  selected: { textDecorationLine: 'underline' },
+  buttonLabel: { ...type.button, textAlign: 'center', flexShrink: 1 },
+  track: { height: space.sm, backgroundColor: colors.raised, borderRadius: radius.small, overflow: 'hidden' },
+  fill: { flex: 1, backgroundColor: colors.blue, borderRadius: radius.small },
+});

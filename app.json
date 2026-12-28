@@ -1,0 +1,32 @@
+{
+  "expo": {
+    "name": "Anilhô",
+    "slug": "anilho",
+    "version": "0.1.0",
+    "userInterfaceStyle": "dark",
+    "orientation": "portrait",
+    "backgroundColor": "#09090B",
+    "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "app.anilho.prototype"
+    },
+    "android": {
+      "package": "app.anilho.prototype",
+      "permissions": [
+        "android.permission.VIBRATE"
+      ]
+    },
+    "plugins": [
+      "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash.png",
+          "imageWidth": 120,
+          "backgroundColor": "#09090B"
+        }
+      ],
+      "expo-sqlite"
+    ]
+  }
+}

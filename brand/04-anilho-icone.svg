@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="titulo descricao">
+  <title id="titulo">Anilhô — ícone do aplicativo</title>
+  <desc id="descricao">Ícone master quadrado de 1024 unidades, fundo opaco e sem cantos incorporados.</desc>
+  <rect id="fundo" x="0" y="0" width="1024" height="1024" fill="#09090B"/><g transform="translate(512 512) scale(3.1) translate(-769 -129)"><g id="simbolo"><path id="circunflexo" fill="#3B82F6" d="M 708 77 V 54 Q 708 47 715 42 L 759 15 Q 769 9 779 15 L 824 42 Q 831 47 831 54 V 77 L 773 44 Q 769 42 765 44 Z"/><path id="anilha" fill="#FFFFFF" fill-rule="evenodd" d="M -87 0 a 87 87 0 1 0 174 0 a 87 87 0 1 0 -174 0 Z M -35 0 a 35 35 0 1 0 70 0 a 35 35 0 1 0 -70 0 Z M -69.968 -24.092 A 74 74 0 0 1 -35.876 -64.722 L -30.543 -55.101 A 63 63 0 0 0 -59.568 -20.511 Z M 35.876 -64.722 A 74 74 0 0 1 69.968 -24.092 L 59.568 -20.511 A 63 63 0 0 0 30.543 -55.101 Z M 33.595 65.934 A 74 74 0 0 1 -33.595 65.934 L -28.601 56.133 A 63 63 0 0 0 28.601 56.133 Z" transform="translate(769 160)"/></g></g>
+</svg>
