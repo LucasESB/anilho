@@ -186,3 +186,45 @@ No **TalkBack**, deslizar para a direita/esquerda para navegar, ativar com duplo
 | Erro e recuperação | Em build de teste com falhas controladas, simular rollback e confirmação perdida. Fechar o alerta e usar a recuperação oferecida. Conferir que o alerta toma o foco, que a tentativa recusada preserva valores e que a recuperação confirmada avança apenas uma vez. Repetir ao escolher um substituto. | Pendente | Pendente |
 
 **Limitações.** Os testes usam substitutos para as referências, o leitor e o quadro de interface. Permanecem pendentes a entrega real do foco, a ordem entre anúncio e leitura do destino, o retorno de alertas, o fim natural do descanso com um controle focado e o comportamento dos modais durante a animação. O host não disponibilizou ADB nem ferramentas de simulação iOS para esta rodada. O parecer integrado acima registra a validação anterior. O RE02 ainda depende da execução deste roteiro para aceite.
+
+## Acompanhamento RE01 · P2
+
+**Situação.** A versão analisada já havia restaurado a comparação Antes e Depois da seção 4.8. Restavam uma associação ambígua no controle de adição de série durante uma troca e uma diferença entre a numeração dos blocos e a posição real dos exercícios quando há circuitos. O diagnóstico integrado acima registra a versão anterior.
+
+| Requisito | Situação encontrada | Evidência e resultado |
+|---|---|---|
+| Estado original | Atendido | Antes usava os blocos da referência capturada na abertura do treino. |
+| Estado resultante | Atendido | Depois usava `previewPlan` para compor a ficha com a seleção, inclusive em mudanças combinadas. Na seleção vazia, informava que a ficha continuava igual. |
+| Posição original por ocorrência | Parcialmente atendido | Blocos individuais e início de circuito já tinham posição original. Cada estação agora mostra sua posição original. |
+| Nova posição após reordenação | Parcialmente atendido | A numeração anterior era por bloco. Depois agora mostra a posição de cada exercício e estação na ordem resultante, contando todas as estações do circuito. |
+| Exercícios substituídos | Atendido | O controle informa a troca e o Depois mostra o substituto na ocorrência correspondente, com carga herdada e orientação limpas. |
+| Exercícios adicionados | Atendido | A inclusão tem número de extra estável. O Depois mostra o exercício incluído com séries, metas, descanso e posição resultante. |
+| Séries adicionadas e removidas | Parcialmente atendido | A composição já aplicava ambas pelo ID da série. A adição ainda citava o exercício original quando a troca estava selecionada. O rótulo visual e acessível agora identifica a ocorrência pela posição original, e o Depois mostra a série sob o exercício resultante. |
+| Carga e repetições | Atendido | As metas permanecem editáveis e acompanham a seleção. A prévia distingue carga vazia de zero e usa metas planejadas ou revisadas, sem derivação dos registros executados. |
+| Orientações permanentes | Atendido | A prévia mostra as orientações das ocorrências mantidas, inclusive por estação, e a remoção da orientação na troca. |
+| Métodos e circuitos | Atendido | Circuitos aparecem inteiros com estações, voltas e descanso. A comparação já exibia drop set, rest-pause e as quatro fases do super slow. |
+| Seleção vazia, atualização e retorno dos detalhes | Atendido por inspeção | A aplicação começa desabilitada. A seleção e as metas ficam no estado do aplicativo e alimentam a prévia ao retornar dos detalhes. A navegação nativa permanece pendente de ensaio. |
+| Equivalência e integridade | Atendido | A tela e a transação usam `previewPlan`. A aplicação relê a sessão finalizada, a referência, a ficha atual e o estado de rascunho. O teste compara ordem, metas, orientação e descanso com a ficha reaberta e confere a independência do histórico. |
+
+A correção reaproveita as linhas da comparação, seus títulos e o checkbox rotulado. Os números foram incorporados às linhas existentes. O estado da revisão, a transação, a recuperação de falhas e o fluxo de foco do RE02 seguem pelos mesmos pontos de entrada.
+
+### Testes e resultados
+
+| Comando | Resultado |
+|---|---|
+| `npm run typecheck` | Aprovado. |
+| `node --test tests/skip.cjs tests/regression.cjs` | 108 aprovados, zero falhas e zero ignorados. |
+| `npx expo export --platform all --output-dir .expo-export` | Aprovado para Android e iOS, com oito ativos e avisos de ambiente sobre `NO_COLOR` e `FORCE_COLOR`. |
+
+### Critérios de aceite do RE01
+
+| Critério | Evidência automatizada | Ensaio pendente em aparelho |
+|---|---|---|
+| CA-37 · Diferenças | Casos sem mudança líquida e revisão indisponível na suíte. | Executar, pular, anotar, trocar e voltar ao original, remover e desfazer. Conferir que a revisão só aparece com diferença estrutural líquida. |
+| CA-38 · Seleção | Nova regressão cobre seleção vazia, parcial e total, exercícios repetidos, remoção, troca, adição, metas editadas e desmarcação. A suíte cobre zero séries e metas inválidas. | Combinar troca, adição e ordem, editar meta, visitar detalhes e voltar. Desmarcar a troca e conferir o nome, as metas e a orientação resultantes. |
+| CA-39 · Blocos | Nova regressão confere posições de estações e extras, ordem persistida e desmarcação de extra. A suíte cobre métodos, IDs novos e circuitos inteiros. | Mover um circuito e desmarcar um extra. Conferir a ordem, as posições e a leitura do circuito como bloco. |
+| CA-40 · Independência | Seleção vazia não grava. Confirmação preserva histórico, metas mantidas e separação entre realizado e planejado. A suíte cobre métricas e sequência. | Finalizar parcialmente, sair, manter a original e confirmar em outro treino. Reabrir a ficha e o histórico. |
+| CA-41 · Conflito | Casos existentes cobrem edição concorrente, rascunho da própria ficha, arquivamento, exclusão e referência ausente ou incompatível. | Verificar a mensagem no resumo após criar conflito e conferir a ficha, o rascunho e o histórico. |
+| CA-42 · Atomicidade | Casos existentes cobrem rollback, tentativa posterior, aplicação única e confirmação perdida. | Em build instalado e modo avião, retomar o treino, testar falha controlada e acionamento repetido, conferir a confirmação e reabrir o app. |
+
+No Android e iOS, testar com fonte ampliada, tela compacta, TalkBack e VoiceOver. Ler os títulos Antes e Depois, identificar duas ocorrências do mesmo exercício pelas posições e conferir a série editada sob o substituto. Avaliar a ordem de leitura, a quebra dos nomes e o esforço de rolagem. A renderização simulada no teste verifica texto e propriedades de acessibilidade declaradas.

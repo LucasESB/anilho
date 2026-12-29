@@ -2,6 +2,16 @@ const { readFileSync } = require('node:fs');
 const ts = require('typescript');
 const workout = require('../src/workout.ts');
 
+function comparisonModules() {
+  const modules = { './workout': workout };
+  for (const name of ['planEditor', 'planChanges']) {
+    const source = readFileSync(require.resolve('../src/' + name + '.ts'), 'utf8');
+    const code = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
+    new Function('require', 'exports', code)(key => modules[key], modules['./' + name] = {});
+  }
+  return modules;
+}
+
 function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, afterCommit, beforeCheck } = {}) {
   const adapter = {
     isInTransactionAsync: () => { beforeCheck?.(); return db.isTransaction; },
@@ -24,15 +34,13 @@ function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, af
     closeAsync: () => {},
   };
   const modules = {
-    './workout': workout,
+    ...comparisonModules(),
     'expo-sqlite': { openDatabaseAsync: () => adapter },
     '@react-native-async-storage/async-storage': { getItem: () => prototypeData },
   };
-  for (const name of ['planEditor', 'planChanges', 'persisted']) {
-    const source = readFileSync(require.resolve('../src/' + name + '.ts'), 'utf8');
-    const code = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
-    new Function('require', 'exports', code)(key => modules[key], modules['./' + name] = {});
-  }
+  const persisted = readFileSync(require.resolve('../src/persisted.ts'), 'utf8');
+  const persistedCode = ts.transpile(persisted, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
+  new Function('require', 'exports', persistedCode)(key => modules[key], modules['./persisted'] = {});
   const source = readFileSync(require.resolve('../src/storage.ts'), 'utf8');
   const code = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
   const api = {};
@@ -40,4 +48,4 @@ function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, af
   return api;
 }
 
-module.exports = { storage };
+module.exports = { storage, comparisonModules };

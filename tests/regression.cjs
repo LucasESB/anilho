@@ -4,13 +4,43 @@ const { DatabaseSync } = require('node:sqlite');
 const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
-const { storage } = require('./sqlite.cjs');
+const { storage, comparisonModules } = require('./sqlite.cjs');
 const workout = require('../src/workout.ts');
 const { calendarFrequency, dayStart, periodTotals } = require('../src/progress.ts');
 const { spokenDuration, watchRestDeadline } = require('../src/restClock.ts');
 const { DraftWrites } = require('../src/draftWrites.ts');
 const { reorderWindow } = require('../src/reorderWindow.ts');
 const { Operations } = require('../src/operations.ts');
+const { previewPlan } = comparisonModules()['./planChanges'];
+
+function reviewScreen(review, selection) {
+  const ts = require('typescript');
+  const source = readFileSync(require.resolve('../src/PlanReview.tsx'), 'utf8');
+  const code = ts.transpile(source, {module:ts.ModuleKind.CommonJS, jsx:ts.JsxEmit.ReactJSX});
+  const render = (type, props) => typeof type === 'function' ? type(props) : {type, ...props};
+  let firstState = true;
+  const modules = {
+    'react/jsx-runtime':{jsx:render, jsxs:render},
+    react:{useState(value) {
+      const state = firstState ? review : value;
+      firstState = false;
+      return [state, () => {}];
+    }, useEffect:() => {}},
+    'react-native':{View:'View', StyleSheet:{create:styles => styles}},
+    './ui':{Copy:'Copy', Heading:'Heading', Field:'Field', Touch:'Touch', Button:'Button'},
+    './theme':{colors:{}, fonts:{}, radius:{}, size:{}},
+    './workout':workout, './planChanges':{previewPlan}, './storage':{},
+  };
+  const exports = {};
+  new Function('require', 'exports', code)(name => modules[name], exports);
+  return exports.PlanReview({selection, busy:false});
+}
+
+function renderedText(node) {
+  if (Array.isArray(node)) return node.map(renderedText).join('');
+  if (node && typeof node === 'object') return renderedText(node.children);
+  return typeof node === 'string' || typeof node === 'number' ? String(node) : '';
+}
 
 function file(t) {
   // Keep rest deadlines independent of machine speed and pauses in the runner.
@@ -101,6 +131,79 @@ async function setup(t, options) {
   await api.savePlan(undefined,plan('A'));
   return {api,f};
 }
+
+test('RE01 prévia combinada corresponde à ficha reaberta', async t => {
+  const {api,f} = await setup(t);
+  const station = {libraryId:2, name:'E2', guidance:'Controle', ...input('0','7')};
+  const circuit = {kind:'circuit', rounds:'3', rest:'40', exercises:[station, station]};
+  const [original] = (await api.savePlan(1, plan('A', [
+    single(1, {}, 2), single(1), circuit,
+  ]))).plans;
+  const {id, exercises:[a,b,c,d], sets} = await api.startWorkout(1);
+  await api.replaceExercise(id, a.position, 3);
+  await api.removeSet(id, sets[0].id);
+  const added = await api.addSet(id, a.position, sets[1].id);
+  const avulsa = added.sets.find(s => s.exercise === a.position && s.number === 2);
+  await api.saveSet(id, avulsa.id, input('99','5'), true);
+  const {session} = await api.addExercise(id, 1, {count:'1', ...input('0','9'), rest:'30'});
+  const extra = session.exercises.at(-1);
+  await api.reorderExercises(id, [c.id,d.id,extra.id,b.id,a.id]);
+  await api.finishWorkout(id, 'partial');
+  const history = await api.loadHistoryEntry(id);
+  const review = await api.reviewPlan(id);
+  const {diff} = review;
+  const goals = {[avulsa.id]:input('2,5','11')};
+  const empty = previewPlan(diff, {keys:[], goals});
+  assert.equal(empty.effective, false);
+  assert.deepEqual(empty.draft.blocks, [...diff.blocks.values()]);
+  await assert.rejects(api.updateFromWorkout(id, {keys:[], goals}), /Selecione uma alteração/);
+
+  const keys = diff.changes.map(change => change.key);
+  const addLabel = diff.changes.find(change => change.key === 'add:' + avulsa.id).label;
+  assert.match(addLabel, /^Posição original 1 · adicionar série/);
+  const selection = {keys, goals};
+  const full = previewPlan(diff, selection);
+  assert.equal(full.error, null);
+  assert.deepEqual(full.order, [c.id,extra.id,b.id,a.id]);
+  assert.deepEqual(full.draft.blocks.at(-1).exercise.sets, [input('','8'), goals[avulsa.id]]);
+  assert.equal(full.draft.blocks.at(-1).exercise.name, 'E3');
+  assert.equal(full.draft.blocks.at(-1).exercise.guidance, undefined);
+  const screen = reviewScreen(review, selection);
+  const [before, after] = renderedText(screen).split('Antes · Ficha original')[1].split('Depois · Com a seleção');
+  assert.match(before, /Posição original 1 · E1.*Série 2 · 8 rep\. · 4 kg.*Orientação: Guia 1/);
+  assert.match(after, /Posição na prévia 2 · Posição original 4 · E2 · 7 rep\. · 0 kg · Orientação: Controle/);
+  assert.match(after, /Posição na prévia 3 · Extra 1 · E1/);
+  assert.match(after, /Posição na prévia 4 · Posição original 2 · E1/);
+  assert.match(after, /Posição na prévia 5 · Posição original 1 · E3.*Série 2 · 11 rep\. · 2,5 kg/);
+  const addedChoice = screen.children[2].map(choice => choice.children[0]).find(node => node.accessibilityLabel === addLabel);
+  assert.equal(addedChoice.accessibilityRole, 'checkbox');
+  assert.equal(addedChoice.accessibilityState.checked, true);
+  const initialScreen = reviewScreen(review);
+  assert.match(renderedText(initialScreen), /Igual à ficha original/);
+  assert.equal(initialScreen.children.find(node => node?.label === 'Atualizar ficha').disabled, true);
+
+  const partial = previewPlan(diff, {keys:keys.filter(key => key !== extra.id && key !== 'replace:' + a.id), goals});
+  assert.deepEqual(partial.order, [c.id,b.id,a.id]);
+  assert.equal(partial.draft.blocks.at(-1).exercise.guidance, 'Guia 1');
+  assert.deepEqual(partial.draft.blocks.at(-1).exercise.sets, [input(), goals[avulsa.id]]);
+  const withoutAddition = previewPlan(diff, {keys:keys.filter(key => key !== 'add:' + avulsa.id), goals});
+  assert.deepEqual(withoutAddition.draft.blocks.at(-1).exercise.sets, [input('','8')]);
+  assert.deepEqual((await api.loadWorkout()).plans[0], original);
+
+  await api.updateFromWorkout(id, selection);
+  const reopened = f.open();
+  const [persisted] = (await reopened.loadWorkout()).plans;
+  const expected = full.draft.blocks.flatMap(block => block.kind === 'circuit'
+    ? block.exercises.map(entry => ({entry, rest:0, sets:[entry]}))
+    : [{entry:block.exercise, rest:Number(block.exercise.rest), sets:block.exercise.sets}]);
+  assert.deepEqual(persisted.exercises.map(e => [e.libraryId,e.name,e.guidance,e.rest,e.sets.map(({grams,reps}) => ({grams,reps}))]),
+    expected.map(({entry, rest, sets}) => [entry.libraryId,entry.name,entry.guidance || null,rest,sets.map(workout.parseSet)]));
+  assert.deepEqual(persisted.circuits, [{position:0,size:2,rounds:3,rest:40}]);
+  assert.deepEqual(persisted.exercises.slice(0,2).map(e => e.id), [c.id,d.id]);
+  assert.equal(persisted.exercises[3].id, b.id);
+  assert.deepEqual(await reopened.loadHistoryEntry(id), history);
+  assert.equal(await reopened.reviewPlan(id), null);
+});
 
 // Compile the actual pure chart calculation without mounting React Native.
 function chart() {

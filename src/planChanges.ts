@@ -76,7 +76,8 @@ export function comparePlan(base: Baseline, session: Session) {
         label: label + ' · remover série ' + (i + 1) + ' (' + formatSet(e.sets[i]) + ')' });
     });
     for (const row of rows.filter(s => !ids.includes(s.id))) {
-      changes.push({ key: 'add:' + row.id, label: label + ' · adicionar série ' + row.number + ' do treino ao final',
+      changes.push({ key: 'add:' + row.id, label: 'Posição original ' + (e.position + 1) +
+        ' · adicionar série ' + row.number + ' do treino ao final',
         goals: [{ id: row.id, input: { kg: '', reps: String(reps) } }] });
     }
   }

@@ -10,12 +10,21 @@ function describeGoal({ kg, reps }: SetInput) {
   return `${reps.trim() || '—'} rep. · ${kg.trim() ? kg.trim() + ' kg' : 'sem carga planejada'}`;
 }
 
-function ReviewBlock({ block, label }: { block: PlanBlockDraft; label: string }) {
+function ReviewBlock({ block, label, position, originalPositions }: {
+  block: PlanBlockDraft; label: string; position?: number; originalPositions: ReadonlyMap<string, number>;
+}) {
   if (block.kind === 'circuit') return <View style={styles.block}>
     <Copy style={styles.title}>{label} · Circuito · {block.rounds} voltas · {block.rest} s entre voltas</Copy>
-    {block.exercises.map((station, index) => <Copy key={station.id ?? index}>
-      {station.name} · {describeGoal(station)}{station.guidance && ` · Orientação: ${station.guidance}`}
-    </Copy>)}
+    {block.exercises.map((station, index) => {
+      const original = station.id === undefined ? undefined : originalPositions.get(station.id);
+      const positions = [
+        position === undefined ? null : `Posição na prévia ${position + index}`,
+        original === undefined ? null : `Posição original ${original}`,
+      ].filter(Boolean).join(' · ');
+      return <Copy key={station.id ?? index}>
+        {positions} · {station.name} · {describeGoal(station)}{station.guidance && ` · Orientação: ${station.guidance}`}
+      </Copy>;
+    })}
   </View>;
   const exercise = block.exercise;
   return <View style={styles.block}>
@@ -72,6 +81,7 @@ export function PlanReview({ id, busy, dismiss, saved, perform, selection: edite
     const original = originalPositions.get(id);
     return original === undefined ? `Extra ${extraPositions.get(id)}` : `Posição original ${original}`;
   }
+  let nextPosition = 1;
   return <View style={styles.card}>
     <Heading>Atualizar ficha de treino?</Heading>
     <Copy>Escolha o que usar nos próximos treinos de {diff.base.plan.name}. As metas novas são editáveis.</Copy>
@@ -112,11 +122,15 @@ export function PlanReview({ id, busy, dismiss, saved, perform, selection: edite
       </View>;
     })}
     <Heading>Antes · Ficha original</Heading>
-    {Array.from(diff.blocks, ([id, block]) => <ReviewBlock key={id} block={block} label={occurrence(id)} />)}
+    {Array.from(diff.blocks, ([id, block]) => <ReviewBlock key={id} block={block}
+      label={occurrence(id)} originalPositions={originalPositions} />)}
     <Heading>Depois · Com a seleção</Heading>
     {preview.effective ? preview.draft.blocks.map((block, index) => {
       const id = preview.order[index];
-      return <ReviewBlock key={id} block={block} label={`Bloco ${index + 1} · ${occurrence(id)}`} />;
+      const position = nextPosition;
+      nextPosition += block.kind === 'circuit' ? block.exercises.length : 1;
+      const label = block.kind === 'circuit' ? occurrence(id) : `Posição na prévia ${position} · ${occurrence(id)}`;
+      return <ReviewBlock key={id} block={block} label={label} position={position} originalPositions={originalPositions} />;
     }) : <Copy>Igual à ficha original. O treino já está salvo.</Copy>}
     {preview.error && <Copy accessibilityRole="alert" style={{ color: colors.error }}>{preview.error}</Copy>}
     {saveFailed && <Copy accessibilityRole="alert" style={{ color: colors.error }}>O treino está salvo. Não foi possível atualizar a ficha. Tente novamente ou mantenha a original.</Copy>}
