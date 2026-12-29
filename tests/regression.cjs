@@ -986,3 +986,128 @@ for(const kg of ['','0']) test('V avulsas com carga '+(kg||'vazia'),async t=>{
   const last=(await api.addSet(id,0,other.id)).sets[1];
   assert.deepEqual([last.grams,last.reps],[5000,7]);
 });
+
+test('RE02 foco de transicao usa o no atual e cancela pedidos cobertos ou desmontados', async () => {
+  const ts = require('typescript');
+  const source = readFileSync(require.resolve('../src/ui.tsx'), 'utf8');
+  const start = source.indexOf('export function scheduleTransitionFocus');
+  const end = source.indexOf('export function useTransitionFocus', start);
+  const code = ts.transpile(source.slice(start, end), { module: ts.ModuleKind.CommonJS });
+  const frames = new Map();
+  const checks = [];
+  const focused = [];
+  const state = { currentState: 'active' };
+  let id = 0;
+  const exports = {};
+  new Function('exports', 'requestAnimationFrame', 'cancelAnimationFrame', 'AccessibilityInfo', 'AppState', code)(
+    exports, callback => { frames.set(++id, callback); return id; }, key => frames.delete(key), {
+      isScreenReaderEnabled: () => new Promise(resolve => checks.push(resolve)),
+      sendAccessibilityEvent: (node, event) => focused.push([node, event]),
+    }, state,
+  );
+  function frame() {
+    for (const [key, callback] of frames) {
+      frames.delete(key);
+      callback();
+    }
+  }
+  async function resolve(enabled = true) {
+    checks.shift()(enabled);
+    await Promise.resolve();
+  }
+  const schedule = exports.scheduleTransitionFocus;
+  let target = 'serie anterior';
+  let settled = 0;
+  const obsolete = schedule(() => target, () => { settled++; });
+  frame();
+  obsolete();
+  schedule(() => target, () => { settled++; });
+  frame();
+  target = 'proxima serie';
+  await resolve();
+  await resolve();
+  assert.deepEqual(focused, [['proxima serie', 'focus']]);
+  assert.equal(settled, 1);
+
+  schedule(() => null);
+  frame();
+  await resolve();
+  schedule(() => 'voz desligada', () => { settled++; });
+  frame();
+  await resolve(false);
+  schedule(() => 'fora do aplicativo');
+  frame();
+  state.currentState = 'background';
+  await resolve();
+  const unmount = schedule(() => 'painel fechado');
+  unmount();
+  frame();
+  assert.equal(checks.length, 0);
+  assert.equal(settled, 2);
+  assert.deepEqual(focused, [['proxima serie', 'focus']]);
+});
+
+test('RE02 fluxo de foco no treino distingue registro, pausa, teclado, painel e recuperacao', () => {
+  const ts = require('typescript');
+  const source = readFileSync(require.resolve('../App.tsx'), 'utf8');
+  const start = source.indexOf('  useLayoutEffect(() => {\n    if (closingPanel) return;');
+  const end = source.indexOf('\n\n  useEffect', start);
+  assert.ok(start > 0 && end > start);
+  const effect = new Function('state', `with (state) { ${ts.transpile(source.slice(start, end))} }`);
+  const ref = current => ({ current });
+  let cleanup, next, inputFocused = false;
+  const state = {
+    panel: null, closingPanel: null, dismissal: 0, recovery: null,
+    showExercises: false, shortPause: false, focusRevision: 0, busy: false, keyboardOpen: false,
+    previousFocus: ref({ panel: null, showExercises: false, shortPause: false, revision: -1 }),
+    pendingFocus: ref(null), focusUndo: ref(false),
+    exerciseListHeading: ref('exercicios'), workoutAction: ref('serie 1'),
+    registrationContext: ref('pausa curta'), exerciseHeading: ref('exercicio'),
+    undoButton: ref(null), exerciseMenu: ref('opcoes'), workoutMenu: ref('ordem'),
+    addButton: ref('adicionar'), editRestButton: ref('descanso'), consultButton: ref('historico'),
+    kgInput: ref({ isFocused: () => inputFocused }), repsInput: ref(null),
+    useLayoutEffect(run) { cleanup?.(); cleanup = run(); },
+    scheduleTransitionFocus(target, settled) {
+      next = () => { const node = target(); settled(); return node; };
+      return () => { next = undefined; };
+    },
+  };
+  function render(patch) { Object.assign(state, patch); effect(state); }
+  function focus() { const callback = next; next = undefined; return callback?.(); }
+  render();
+  assert.equal(focus(), 'serie 1');
+  render({ busy: true });
+  assert.equal(focus(), undefined);
+  state.workoutAction.current = 'serie 2';
+  render({ busy: false, focusRevision: 1 });
+  assert.equal(focus(), 'serie 2');
+  render({ busy: true });
+  state.workoutAction.current = 'serie 3';
+  render({ busy: false, focusRevision: 2 });
+  assert.equal(focus(), 'serie 3');
+
+  state.workoutAction.current = null;
+  render({ shortPause: true, focusRevision: 3 });
+  assert.equal(focus(), 'pausa curta');
+  state.workoutAction.current = 'bloco seguinte';
+  render({ shortPause: false });
+  assert.equal(focus(), 'bloco seguinte');
+  render({ keyboardOpen: true, focusRevision: 4 });
+  assert.equal(focus(), undefined);
+  inputFocused = true;
+  render({ keyboardOpen: false });
+  assert.equal(focus(), null);
+  inputFocused = false;
+  render({ panel: 'note' });
+  render({ panel: null, closingPanel: {} });
+  assert.equal(focus(), undefined);
+  render({ closingPanel: null, dismissal: 1 });
+  assert.equal(focus(), 'opcoes');
+  render({ busy: true });
+  render({ busy: false, recovery: {} });
+  assert.equal(focus(), undefined);
+  render({ recovery: null });
+  assert.equal(focus(), undefined);
+  render({ showExercises: true });
+  assert.equal(focus(), 'exercicios');
+});

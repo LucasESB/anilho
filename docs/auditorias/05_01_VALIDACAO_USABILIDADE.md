@@ -133,3 +133,56 @@ Para E02/E10, repetir abertura, saída e avanço com TalkBack e VoiceOver ligado
 O modo avião em build instalado, o processo de encerramento/retomada, a ativação por leitores, a adaptação a telas compactas e a descoberta sem orientação permanecem sem evidência nativa. RD01 continua pertinente com histórico volumoso. Manter a lista atrás do detalhe merece medição em aparelho de memória limitada. Os testes de recuperação A02/A03 e C01–C06 protegem regras, mas as novas transições podem alterar o acesso a essas regras pela tela.
 
 **Reprovado.** A adequação da comparação da ficha ao contrato está pendente e a coordenação de foco ainda tem lacunas no fluxo de registro. Para encerrar o aceite, resolver ou deliberar sobre RE01, verificar RE02–RE04 em aparelho e registrar as decisões de produto e os resultados Android/iOS do checklist. Os resultados automatizados sustentam o domínio local e a exportação nas condições verificadas.
+
+## Acompanhamento RE02 · P1
+
+**Situação.** Correção implementada. Aceite com TalkBack e VoiceOver pendente em aparelho físico.
+
+**Causa confirmada por inspeção.** A versão anterior desta árvore já incrementava a revisão de foco após um registro aceito. O mesmo efeito tratava avanço, pausa curta e retorno de painel com uma espera fixa de 350 ms. A espera não acompanhava a montagem do destino, o fechamento nativo nem o tempo disponível para agir. O botão de registro podia ser reutilizado para outra série enquanto o anúncio repetia o contexto que o novo botão já informava. Cadastro e histórico no seletor substituíam a página dentro do mesmo modal, sem novo `onShow`.
+
+| Transição | Gerenciamento adotado |
+|---|---|
+| Início e retomada de treino | Solicita foco após montar o treino. O destino é a ação disponível, o contexto de pausa curta ou o título da lista quando há pulados a revisar. No iOS, iniciar de uma prévia aguarda o fechamento nativo. |
+| Registro, avanço de série e exercício | A gravação aceita solicita foco na próxima ação montada. A identidade do botão de registro acompanha a série e a etapa. A fala do registro descreve o que foi salvo e o botão informa o destino seguinte. |
+| Descanso normal | Ao iniciar com um registro, o foco acompanha a próxima ação. Ajustes que preservam os controles e vencimento natural usam a interação nativa. Pular ou encerrar pelo ajuste, quando o controle desaparece, solicita foco na ação disponível. |
+| Pausa curta | O início expõe o texto de pausa e o próximo bloco. Quando o botão volta, o foco acompanha a ação disponível se o treino estiver exposto e sem edição. Se outro painel estiver aberto, o retorno desse painel resolve o destino. |
+| Drop set, rest-pause, super slow e circuitos | O mesmo caminho de registro cobre mudanças de etapa, exercício, estação e volta, inclusive encerramento de série parcial. Expandir a cadência ou ajustar valores conserva o comportamento nativo. |
+| Painéis e seletor | A entrada usa `onShow`. No seletor, cadastro, classificação, histórico e retorno à biblioteca focam o título da página montada. Busca, filtros e seleção múltipla usam a navegação nativa. Ao fechar um painel do treino, o destino é o acionador ou uma ação da tela atual. No iOS, o modal fica montado até `onDismiss`. No Android, a solicitação usa o quadro seguinte ao commit da remoção do modal. |
+| Revisão de pulados e finalização | A lista recebe foco no título e a retomada volta à ação da série. O resumo recebe foco no título montado. O cancelamento de alertas e a volta após descarte continuam sob controle nativo. |
+| Falhas e recuperação | Alertas nativos recebem a atenção durante falha e recuperação. As transições de sucesso aguardam a aceitação da operação. O seletor e o menu de exercício permanecem disponíveis quando a operação que os fecharia falha. Falhas de validação mantêm o foco de teclado no campo indicado. |
+
+A solicitação assistiva reutiliza `AccessibilityInfo.sendAccessibilityEvent` do React Native 0.88.2. Ela é cancelada se a transição for substituída ou o componente desmontar. A tela protege campos em edição e não usa os ticks do cronômetro como gatilho. A fila de operações e as transações continuam responsáveis pela confirmação da gravação.
+
+**Arquivos alterados**
+
+- [App.tsx](../../App.tsx) coordena os destinos do treino, do seletor, das prévias e do resumo.
+- [src/ui.tsx](../../src/ui.tsx) agenda pedidos canceláveis e permite aguardar o fechamento nativo dos painéis envolvidos.
+- [tests/regression.cjs](../../tests/regression.cjs) cobre o agendamento e a seleção de destino com substitutos para os eventos nativos.
+- [05_01_VALIDACAO_USABILIDADE.md](05_01_VALIDACAO_USABILIDADE.md) registra resultados e o roteiro em aparelho.
+
+**Verificação automatizada.** A suíte verifica entrada no treino, registros consecutivos, pausa curta, troca rápida do destino, ausência de leitor, teclado, painel em fechamento, desmontagem e recuperação sem avanço indevido. Os casos existentes de relógio, persistência e A02 exercitam vencimento normal, falha antes e depois do commit, gravação única e retomada da sessão.
+
+| Comando | Resultado |
+|---|---|
+| `npm run typecheck` | Aprovado. |
+| `node --test tests/skip.cjs tests/regression.cjs` | 107 testes aprovados, zero falhas e zero ignorados. |
+| `npx expo export --platform all --output-dir .expo-export` | Aprovado. Exportou bundles Hermes para Android e iOS e oito ativos. Metro emitiu avisos sobre `NO_COLOR` e `FORCE_COLOR`. |
+
+### Roteiro RE02 para TalkBack e VoiceOver
+
+Usar um build instalado com base descartável. Preparar duas fichas, uma tradicional com três séries preenchidas no primeiro exercício e dois exercícios seguintes, e outra com drop set, rest-pause, super slow e circuito de duas estações e duas voltas. Incluir descanso normal e um exercício elegível para pular. Fazer uma rodada em modo avião. Registrar SO, versão do leitor, modalidade de navegação, alvo antes/depois e frase ouvida. Contar gestos de navegação separadamente das ativações.
+
+No **TalkBack**, deslizar para a direita/esquerda para navegar, ativar com duplo toque e repetir o fechamento com **Voltar** do Android. Com teclado aberto, conferir a ordem teclado → painel → tela. No **VoiceOver**, usar os mesmos gestos de navegação e ativação, repetir com os botões de fechar e testar o gesto de escape de dois dedos onde estiver disponível. Em ambos, repetir um registro com leitor desligado e verificar uma única gravação por toque.
+
+| Ensaio | Passos e evidência esperada | TalkBack | VoiceOver |
+|---|---|---|---|
+| Entrada e retomada | Iniciar pelo atalho e pela prévia. Sair e retomar, inclusive fechando o app em modo avião durante descanso correndo, pausado e já vencido. Conferir foco no próximo destino executável ou na lista de revisão. | Pendente | Pendente |
+| Séries consecutivas e rápidas | Registrar as três séries e atravessar a troca de exercício. Ativar rapidamente, voltar durante uma transição e reabrir. O foco corresponde à última tela e série confirmadas. Conferir gravações e contexto no histórico. | Pendente | Pendente |
+| Teclado | Editar carga e repetições, corrigir valores inválidos e registrar com teclado aberto. Abrir e fechar busca e formulário. Conferir que digitar mantém o campo ativo e que o foco só avança depois do registro aceito. | Pendente | Pendente |
+| Descanso normal | Deixar vencer enquanto explora o treino e enquanto usa os controles. Repetir com pausa/retomada, pular e reduzir até encerrar. O leitor fica silencioso a cada tick. Ao remover o controle pela ação explícita, o foco volta ao treino. Observar o que ocorre quando o controle focado desaparece no vencimento natural. | Pendente | Pendente |
+| Pausa curta e métodos | Registrar etapas de drop set e rest-pause. Deixar uma pausa vencer, pular outra e testar uma terceira sob um painel. Conferir contexto durante a pausa e foco no bloco certo quando disponível. Encerrar uma série parcialmente. Consultar a cadência e atravessar estação e volta de circuito. | Pendente | Pendente |
+| Painéis e seletor | Abrir, fechar e reabrir rapidamente opções, nota, histórico, ordenação e extras. Trocar do menu para outro painel, abrir consulta e cadastro no seletor, salvar ou cancelar e voltar à busca. Conferir contenção e retorno ao acionador ou sucessor, inclusive depois de remover um extra. | Pendente | Pendente |
+| Pulados e finalização | Pular um exercício, registrar até a lista de revisão, retomar um pulado, abrir e cancelar a confirmação parcial. Repetir finalização parcial e completa. Conferir foco na lista, na ação de retomada e no título do resumo. | Pendente | Pendente |
+| Erro e recuperação | Em build de teste com falhas controladas, simular rollback e confirmação perdida. Fechar o alerta e usar a recuperação oferecida. Conferir que o alerta toma o foco, que a tentativa recusada preserva valores e que a recuperação confirmada avança apenas uma vez. Repetir ao escolher um substituto. | Pendente | Pendente |
+
+**Limitações.** Os testes usam substitutos para as referências, o leitor e o quadro de interface. Permanecem pendentes a entrega real do foco, a ordem entre anúncio e leitura do destino, o retorno de alertas, o fim natural do descanso com um controle focado e o comportamento dos modais durante a animação. O host não disponibilizou ADB nem ferramentas de simulação iOS para esta rodada. O parecer integrado acima registra a validação anterior. O RE02 ainda depende da execução deste roteiro para aceite.

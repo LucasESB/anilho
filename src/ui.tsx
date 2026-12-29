@@ -1,6 +1,6 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type ComponentProps, type ComponentRef, type Ref, type RefObject } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type DependencyList, type ReactNode, type ComponentProps, type ComponentRef, type Ref, type RefObject } from 'react';
 import {
-  AccessibilityInfo, ActivityIndicator, Animated, Easing, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View,
+  AccessibilityInfo, ActivityIndicator, Animated, AppState, Easing, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View,
   type PressableProps, type StyleProp, type TextProps, type TextStyle, type ViewStyle,
 } from 'react-native';
 import type { LucideIcon } from 'lucide-react-native';
@@ -50,6 +50,30 @@ export function focusForScreenReader(target: () => ComponentRef<typeof Text> | C
   }).catch(() => {});
 }
 
+export function scheduleTransitionFocus(target: Parameters<typeof focusForScreenReader>[0], settled?: () => void) {
+  let current = true;
+  const frame = requestAnimationFrame(() => {
+    void AccessibilityInfo.isScreenReaderEnabled().then(enabled => {
+      if (!current) return;
+      const node = enabled && AppState.currentState !== 'background' && AppState.currentState !== 'inactive'
+        ? target() : null;
+      settled?.();
+      if (node) AccessibilityInfo.sendAccessibilityEvent(node, 'focus');
+    }).catch(() => { if (current) settled?.(); });
+  });
+  return () => {
+    current = false;
+    cancelAnimationFrame(frame);
+  };
+}
+
+export function useTransitionFocus(target: Parameters<typeof focusForScreenReader>[0] | null, transition: DependencyList) {
+  useLayoutEffect(() => target ? scheduleTransitionFocus(target) : undefined, transition);
+}
+
+// Keeps the existing native modal alive on iOS until dismissal is acknowledged.
+export const ClosingWorkoutPanel = createContext<(() => void) | null>(null);
+
 export function announceWorkoutFeedback(message: string) {
   if (Platform.OS === 'ios') {
     AccessibilityInfo.announceForAccessibilityWithOptions(message, { queue: true });
@@ -58,11 +82,14 @@ export function announceWorkoutFeedback(message: string) {
   }
 }
 
-export function Panel({ animationType, initialFocus, onShow, ...props }: ComponentProps<typeof Modal> & {
+export function Panel({ animationType, initialFocus, onShow, onDismiss, ...props }: ComponentProps<typeof Modal> & {
   initialFocus?: RefObject<ComponentRef<typeof Text> | null>;
 }) {
   const reduced = useContext(ReducedMotion);
-  return <Modal {...props} animationType={reduced ? 'none' : animationType} onShow={event => {
+  const closing = useContext(ClosingWorkoutPanel);
+  return <Modal {...props} visible={closing ? false : props.visible} onDismiss={closing ?? onDismiss}
+    animationType={reduced ? 'none' : animationType} onShow={event => {
+    if (closing) return;
     onShow?.(event);
     if (initialFocus) focusForScreenReader(() => initialFocus.current);
   }} />;
