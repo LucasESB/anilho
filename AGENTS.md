@@ -98,6 +98,14 @@
 - `npm ci` instala as dependências do lockfile. `npm start` abre o servidor Expo para uso com o Expo Go.
 - Use Node.js 22.21 ou mais recente e Expo Go compatível com o SDK 58 para desenvolvimento em aparelho.
 - `npm run typecheck` verifica os tipos. `npx expo export --platform all --output-dir .expo-export` verifica o empacotamento para Android e iOS.
+- `npm run test:ui` executa o piloto Jest em `tests/ui/**/*.test.tsx`. Para investigar recursos que impedem a saída, use `npm run test:ui -- --detectOpenHandles`.
+- `node --test tests/skip.cjs tests/regression.cjs` executa a suíte existente, incluindo o SQLite do Node.
+
+## Testes de interface
+
+- Consulte os guias da versão instalada em `node_modules/@testing-library/react-native/docs/`, começando por `guides/llm-guidelines.md`. Aguarde as APIs assíncronas do RNTL, inclusive na desmontagem.
+- Exercite o App e Operations reais. Consulte a tela por papel, nome acessível, rótulo ou texto. Use promessas controladas para gravações pendentes e erros sintéticos para recuperação. Confira o estado visível e a quantidade de chamadas. Conte separadamente ajustes persistidos durante a edição e comandos de conclusão.
+- Mantenha os testes de transações, recibos e migrações na suíte Node/SQLite. A remontagem com a fixture de interface simula a releitura de uma sessão. Para validar encerramento do processo e retomada em modo avião, use um build instalado.
 
 ## Como evoluir o app
 

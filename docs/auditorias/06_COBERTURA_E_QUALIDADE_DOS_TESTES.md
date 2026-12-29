@@ -279,6 +279,49 @@ Os primeiros ensaios expuseram erros de preparação e expectativa do teste. A f
 - A evidência vem de SQLite de desktop com dados sintéticos. Atualização em APK, modo avião, encerramento do processo e a ponte nativa do Expo ficam fora desta execução.
 - **F03 apto para encerramento na camada automatizada.** A suíte detecta a regressão de nomes e cobre os contratos atuais de arquivo, restauração e sequência. O B04 permanece aberto como risco de migração legado.
 
+## Acompanhamento F02 · Registro e recuperação na interface
+
+### Diagnóstico e compatibilidade
+
+A suíte Node/SQLite já exercitava o A02 na fila, nas transações e no coordenador. Faltava verificar o contrato entre os controles do treino e essas operações. Uma edição válida dispara um ajuste persistente a cada alteração e a conclusão dispara um comando distinto. O piloto confere essas chamadas, os bloqueios e as transições visíveis.
+
+O lockfile mantém Expo 58.1.5 (SDK 58), React 19.3.0, React Native 0.88.2 e TypeScript 6.0.3. A validação usou Node 22.21.0 e npm 11.6.2. O SDK recomenda Jest 30 e indica `jest-expo ~58.0.18` no manifesto local. O Jest 30 aceita Node 22 e requer TypeScript 5.4 ou superior para seus tipos. [Referência do SDK 58](https://docs.expo.dev/versions/v58.0.0/), [guia de testes do Expo](https://docs.expo.dev/develop/unit-testing/), [compatibilidade do Jest 30](https://jestjs.io/docs/upgrading-to-jest30#compatibility).
+
+| Dependência de desenvolvimento | Versão | Motivo |
+| --- | --- | --- |
+| `jest`, `@jest/globals` | 30.5.2 | Executor recomendado pelo Expo e tipos por importação explícita nos testes. |
+| `jest-expo` | 58.0.18 | Preset publicado para o SDK 58. |
+| `@react-native/jest-preset` | 0.88.2 | Peer do preset Expo, alinhado ao React Native instalado. |
+| `@testing-library/react-native` | 14.2.0 | API assíncrona de interação e consultas semânticas. Os peers aceitam React ≥19, React Native ≥0.78 e Jest ≥29. |
+| `test-renderer` | 1.3.0 | Peer do RNTL e versão usada pelo preset Expo. O reconciliador 0.34.0 aceita React 19.3.0. |
+| `babel-jest` | 30.5.2 | Fixado na raiz para resolver o conflito de instalação estrita entre os transformadores do Jest 30 e do preset RN, que ainda depende do 29. |
+
+As versões foram conferidas no registro npm e instaladas com `--strict-peer-deps`. O preset Expo usa o transformador 30. A configuração aplica a mesma transformação aos ícones `.mjs` do Lucide. O conjunto de versões das dependências de produção do lockfile permaneceu igual. [Instalação e renderizador do RNTL](https://oss.callstack.com/react-native-testing-library/docs/start/quick-start#installation).
+
+### Cenários e evidências
+
+- `npm run test:ui` executa apenas arquivos `tests/ui/**/*.test.tsx`. As duas suítes renderizam o App real e mantêm o coordenador Operations, os componentes e a navegação em execução. A fixture compartilhada fornece uma sessão de duas séries e simula a fronteira de persistência.
+- Registro (4 casos) cobre edição de carga e reps com vírgula e ponto, carga convertida em gramas pelo parser de produção, conclusão em um toque com valores preenchidos e toques concorrentes com gravação pendente. As asserções verificam as chamadas de ajuste e a chamada única de conclusão, o botão desabilitado, o progresso e a próxima série.
+- Recuperação (7 casos) cobre rejeição antes da confirmação com preservação dos campos, retry da leitura de referências após a retomada e recuperação de falha no feedback após gravar, inclusive quando a primeira recarga falha. O alerta da leitura de referências oferece **Tentar novamente**. A falha da recarga após registrar oferece **Recarregar dados**. Ambos os caminhos conferem as contagens de escrita e leitura.
+- A recuperação também cobre verificação de confirmação inicialmente indisponível, confirmação posterior do registro, verificação de rollback com retomada da edição e desmontagem seguida de remontagem com apenas uma série concluída.
+- Mutações temporárias verificaram a sensibilidade do piloto. Remover o bloqueio de operação ativa produziu duas chamadas de gravação. Classificar a consulta de referências como escrita removeu a opção de retry e fez o caso correspondente falhar. Os arquivos de produção foram restaurados.
+
+### Validação do F02
+
+| Comando | Resultado |
+| --- | --- |
+| `npm run test:ui` | 11 de 11 passaram em três execuções consecutivas. A terceira usou `--detectOpenHandles` e encerrou sem recursos abertos reportados. |
+| `node --test tests/skip.cjs tests/regression.cjs` | 130 de 130 passaram. |
+| `npm run typecheck` | Passou, incluindo os testes de interface. |
+| `npx expo export --platform all --output-dir .expo-export` | Gerou os bundles Hermes para Android e iOS. O ambiente emitiu avisos de configuração de cor no terminal. |
+| `npm ls --all` | Passou sem conflitos de peers reportados. |
+
+### Limites e parecer
+
+Os mocks simulam SQLite, preferências, fontes e pontos nativos de apresentação. A conversão usa `parseSet` e a confirmação incerta usa a classe `UnconfirmedWrite` real. O processo transacional e o recibo continuam cobertos pela suíte Node/SQLite. A remontagem reaproveita a fixture em memória e verifica a releitura pela tela.
+
+O piloto atende ao escopo automatizado do F02. A validação em build instalado ainda deve conferir o teclado decimal, os alertas, o toque rápido e a retomada em modo avião após encerrar o processo, incluindo um treino com descanso ativo. Em uma ampliação, priorize o percurso nativo de retomada e mantenha a matriz numérica ampliada no F05.
+
 ## Acompanhamento F01 · Persistência nativa de atualização e retomada
 
 **P1 · Aberto para homologação nativa.** O [relatório F01](06_01_F01_PERSISTENCIA_NATIVA.md) registra o APK local 0.1.1 (código 2), candidato a origem v12, e o roteiro de atualização para v21, instalação limpa e recuperação offline em alvos isolados. A distribuição do APK e a compatibilidade com um destino ainda precisam ser confirmadas.
