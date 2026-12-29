@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type ComponentRef } from 'react';
-import { Alert, AccessibilityInfo, Animated, ScrollView, StyleSheet, Vibration, View, useWindowDimensions } from 'react-native';
+import { Alert, AccessibilityInfo, Animated, ScrollView, StyleSheet, Text, Vibration, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import ArrowUp from 'lucide-react-native/icons/arrow-up';
 import ArrowDown from 'lucide-react-native/icons/arrow-down';
 import GripVertical from 'lucide-react-native/icons/grip-vertical';
 import Check from 'lucide-react-native/icons/check';
-import { Panel, Button, Copy, Heading } from './ui';
+import { Panel, Button, Copy, Heading, Touch } from './ui';
 import { colors, space, size, type } from './theme';
 import { reorderWindow } from './reorderWindow';
 
@@ -20,6 +20,7 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
   const { fontScale } = useWindowDimensions();
   const height = Math.max(72, Math.ceil((onSave ? 78 : 48) * fontScale + 24));
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const heading = useRef<ComponentRef<typeof Text>>(null);
   const offset = useRef(0);
   const viewport = useRef(0);
   const drag = useRef<Drag | null>(null);
@@ -100,9 +101,9 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
     indices.sort((a, b) => a - b);
   }
 
-  return <Panel animationType="slide" onRequestClose={onClose}>
-    <SafeAreaView style={styles.screen}>
-      <Heading style={styles.heading}>{title}</Heading>
+  return <Panel animationType="slide" onRequestClose={onClose} initialFocus={heading}>
+    <SafeAreaView accessibilityViewIsModal style={styles.screen}>
+      <Heading ref={heading} style={styles.heading}>{title}</Heading>
       <Copy>Arraste pela alça ou use as setas.{!onSave && ' A ordem é salva no rascunho.'}</Copy>
       <ScrollView ref={scroll} scrollEnabled={!moving} removeClippedSubviews={false}
         onLayout={event => { viewport.current = event.nativeEvent.layout.height; updateWindow(); }}
@@ -133,13 +134,15 @@ export function ReorderList({ items, title, onMove, onClose, onSave }: {
                 onResponderTerminate={() => finish(false)} onResponderRelease={() => finish(true)}>
                 <GripVertical size={22} color={colors.blueLight} accessible={false} />
               </View>
-              <View style={{ flex: 1 }}>
-                <Copy style={type.table} accessibilityLabel={(index + 1) + '. ' + name}
-                  accessibilityRole={details ? 'button' : undefined}
-                  onPress={details ? () => Alert.alert(name, details) : undefined}
-                  numberOfLines={2}>{(held ? moving.to : index) + 1}. {name}</Copy>
-                {status && <Copy style={{ color: colors.blueLight }}>{status}</Copy>}
-              </View>
+              {details ? <Touch accessibilityRole="button" accessibilityLabel={`Detalhes: ${name}, posição ${index + 1}`}
+                accessibilityState={{ disabled: !!moving }} disabled={!!moving}
+                onPress={() => Alert.alert(name, details)} style={styles.details}>
+                <Copy style={[type.table, styles.detailsLabel]} numberOfLines={2}>{(held ? moving.to : index) + 1}. {name}</Copy>
+                {status && <Copy style={styles.status}>{status}</Copy>}
+              </Touch> : <View style={styles.item}>
+                <Copy style={type.table} numberOfLines={2}>{(held ? moving.to : index) + 1}. {name}</Copy>
+                {status && <Copy style={styles.status}>{status}</Copy>}
+              </View>}
               <Button compact iconOnly label={'Subir ' + name} icon={ArrowUp} disabled={!!moving || index === 0}
                 onPress={() => move(index, index - 1)} />
               <Button compact iconOnly label={'Descer ' + name} icon={ArrowDown} disabled={!!moving || index === limit}
@@ -165,5 +168,8 @@ const styles = StyleSheet.create({
     paddingRight: 8, borderRadius: 16, borderWidth: 1, borderColor: colors.border },
   active: { backgroundColor: colors.blueSubtle, borderColor: colors.blueLight },
   grip: { alignSelf: 'stretch', width: 48, alignItems: 'center', justifyContent: 'center' },
-
+  item: { flex: 1 },
+  details: { flex: 1, minHeight: size.touch, minWidth: size.touch, justifyContent: 'center' },
+  detailsLabel: { color: colors.blueLight, textDecorationLine: 'underline' },
+  status: { color: colors.blueLight },
 });

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type ComponentProps, type ComponentRef, type Ref, type RefObject } from 'react';
 import {
   AccessibilityInfo, ActivityIndicator, Animated, Easing, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View,
   type PressableProps, type StyleProp, type TextProps, type TextStyle, type ViewStyle,
@@ -43,9 +43,29 @@ export function MotionSettings({ children }: { children: ReactNode }) {
   return <ReducedMotion.Provider value={reduced}>{children}</ReducedMotion.Provider>;
 }
 
-export function Panel({ animationType, ...props }: ComponentProps<typeof Modal>) {
+export function focusForScreenReader(target: () => ComponentRef<typeof Text> | ComponentRef<typeof View> | null) {
+  void AccessibilityInfo.isScreenReaderEnabled().then(enabled => {
+    const node = enabled ? target() : null;
+    if (node) AccessibilityInfo.sendAccessibilityEvent(node, 'focus');
+  }).catch(() => {});
+}
+
+export function announceWorkoutFeedback(message: string) {
+  if (Platform.OS === 'ios') {
+    AccessibilityInfo.announceForAccessibilityWithOptions(message, { queue: true });
+  } else {
+    AccessibilityInfo.announceForAccessibility(message);
+  }
+}
+
+export function Panel({ animationType, initialFocus, onShow, ...props }: ComponentProps<typeof Modal> & {
+  initialFocus?: RefObject<ComponentRef<typeof Text> | null>;
+}) {
   const reduced = useContext(ReducedMotion);
-  return <Modal {...props} animationType={reduced ? 'none' : animationType} />;
+  return <Modal {...props} animationType={reduced ? 'none' : animationType} onShow={event => {
+    onShow?.(event);
+    if (initialFocus) focusForScreenReader(() => initialFocus.current);
+  }} />;
 }
 
 export function Reveal({ children, style, duration = motion.expand }: {
@@ -67,12 +87,14 @@ export function Reveal({ children, style, duration = motion.expand }: {
   return <Animated.View style={[style, { opacity }]}>{children}</Animated.View>;
 }
 
-export function Copy({ children, style, ...props }: TextProps) {
+export function Copy({ children, style, ...props }: TextProps & { ref?: Ref<ComponentRef<typeof Text>> }) {
   return <Text {...props} style={[styles.copy, style]}>{children}</Text>;
 }
 
-export function Heading({ children, style }: { children: ReactNode; style?: StyleProp<TextStyle> }) {
-  return <Text accessibilityRole="header" style={[styles.heading, style]}>{children}</Text>;
+export function Heading({ children, style, ref }: {
+  children: ReactNode; style?: StyleProp<TextStyle>; ref?: Ref<ComponentRef<typeof Text>>;
+}) {
+  return <Text ref={ref} accessibilityRole="header" style={[styles.heading, style]}>{children}</Text>;
 }
 
 export function Field({ style, onFocus, onBlur, ...props }: ComponentProps<typeof TextInput>) {
@@ -83,7 +105,7 @@ export function Field({ style, onFocus, onBlur, ...props }: ComponentProps<typeo
     style={[style, focused && styles.focus]} />;
 }
 
-export function Touch({ style, onBlur, onFocus, ...props }: PressableProps) {
+export function Touch({ style, onBlur, onFocus, ...props }: PressableProps & { ref?: Ref<ComponentRef<typeof View>> }) {
   const [focused, setFocused] = useState(false);
   return <Pressable {...props}
     onFocus={event => { setFocused(true); onFocus?.(event); }}
@@ -96,16 +118,16 @@ type ButtonProps = {
   label: string; accessibilityLabel?: string; onPress: () => void; icon?: LucideIcon;
   primary?: boolean; compact?: boolean; iconOnly?: boolean; disabled?: boolean; busy?: boolean;
   variant?: 'secondary' | 'outline' | 'ghost' | 'danger' | 'destructive';
-  selected?: boolean; expanded?: boolean; style?: StyleProp<ViewStyle>;
+  selected?: boolean; expanded?: boolean; style?: StyleProp<ViewStyle>; ref?: Ref<ComponentRef<typeof View>>;
 };
 
 export function Button({ label, accessibilityLabel = label, onPress, icon: Icon, primary = false, compact = false,
-  iconOnly = false, disabled = false, busy = false, selected, expanded, variant = 'secondary', style }: ButtonProps) {
+  iconOnly = false, disabled = false, busy = false, selected, expanded, variant = 'secondary', style, ref }: ButtonProps) {
   const inactive = disabled || busy;
   const destructive = variant === 'destructive';
   const tone = disabled && !busy ? colors.muted : primary || destructive ? colors.canvas
     : variant === 'danger' ? colors.error : variant === 'outline' || variant === 'ghost' ? colors.blueLight : colors.text;
-  return <Touch accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+  return <Touch ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
     accessibilityState={{ disabled: inactive, busy, selected, expanded }} disabled={inactive} onPress={onPress}
     style={({ pressed }) => [
       styles.button, compact && styles.compact, iconOnly && styles.icon,

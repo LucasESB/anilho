@@ -7,7 +7,7 @@ import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import { Touch, Button, Copy } from './ui';
 import { colors, fonts, radius, size, space, type } from './theme';
 import { formatTime, type Rest } from './workout';
-import { restClockValue, watchRestDeadline } from './restClock';
+import { restClockValue, spokenDuration, watchRestDeadline } from './restClock';
 import type { RestAction } from './storage';
 
 function useRestClock(rest: Rest | null, seconds: boolean) {
@@ -39,7 +39,8 @@ export function useRestRunning(rest: Rest | null) {
 export function RestCountdown({ rest }: { rest: Rest }) {
   const seconds = useRestClock(rest, true);
   if (!seconds) return null;
-  return <Copy style={styles.countdown}>
+  return <Copy accessibilityLabel={`${rest.short ? 'Pausa curta' : 'Descanso'}, ${spokenDuration(seconds)}`}
+    accessibilityLiveRegion="none" style={styles.countdown}>
     {rest.short ? 'Pausa curta' : 'Descanso'} · {formatTime(seconds)}
   </Copy>;
 }
@@ -53,22 +54,23 @@ export function RestTimer({ rest, preview, busy, onAction }: {
   const seconds = useRestClock(rest, true);
   const finished = seconds === 0;
   const [expanded, setExpanded] = useState(false);
-  if (finished) return <Copy style={[type.label, { color: colors.success }]}>
-    {rest.short ? 'Pausa curta concluída' : 'Descanso concluído'} · {formatTime(seconds)}
-  </Copy>;
-  const status = rest.short ? 'Pausa curta' : paused ? 'Pausado' : 'Descanso';
+  const status = finished ? (rest.short ? 'Pausa curta concluída' : 'Descanso concluído')
+    : rest.short ? 'Pausa curta' : paused ? 'Descanso pausado' : 'Descanso';
   return <View style={styles.timer}>
     <View style={styles.line}>
-      <Touch accessibilityHint="Mostrar ou ocultar detalhes do descanso" accessibilityRole="button" accessibilityState={{ expanded }}
-        accessibilityLabel={status + ', ' + formatTime(seconds) + ', detalhes'}
+      <Touch accessibilityHint={expanded ? 'Oculta os detalhes do descanso' : 'Mostra os detalhes do descanso'}
+        accessibilityRole="button" accessibilityState={{ expanded }} accessibilityLiveRegion="none"
+        accessibilityLabel={status} accessibilityValue={{ text: spokenDuration(seconds) }}
         onPress={() => setExpanded(!expanded)} style={styles.label}>
         <View style={[styles.clock, narrow && styles.inline]}>
-          <Copy style={[type.label, { color: colors.blueLight }]}>{status}</Copy>
-          <Copy style={[styles.time, expanded && !narrow && styles.large]}>{formatTime(seconds)}</Copy>
+          <Copy style={[type.label, finished ? styles.complete : styles.status]}>{status}</Copy>
+          <Copy style={[styles.time, narrow && styles.compactTime, expanded && !narrow && type.largeMetric, finished && styles.complete]}>
+            {formatTime(seconds)}
+          </Copy>
         </View>
         <ChevronDown size={16} color={colors.blueLight} style={expanded && styles.up} />
       </Touch>
-      <View style={styles.actions}>
+      {!finished && <View style={styles.actions}>
         {!rest.short && <>
           <Button compact label="−15" accessibilityLabel="Diminuir descanso em 15 segundos"
             disabled={busy} onPress={() => onAction('shorten')} />
@@ -79,9 +81,9 @@ export function RestTimer({ rest, preview, busy, onAction }: {
         </>}
         <Button compact iconOnly={narrow} icon={narrow ? SkipForward : undefined} label="Pular" accessibilityLabel={rest.short ? 'Pular pausa curta' : 'Pular descanso'}
           disabled={busy} onPress={() => onAction('skip')} />
-      </View>
+      </View>}
     </View>
-    {(expanded || rest.short) && <Copy>{preview}</Copy>}
+    {(expanded || (rest.short && !finished)) && <Copy>{preview}</Copy>}
   </View>;
 }
 
@@ -92,8 +94,10 @@ const styles = StyleSheet.create({
   clock: { flexShrink: 1 },
   countdown: { color: colors.blueLight, fontFamily: fonts.label },
   inline: { flexDirection: 'row', alignItems: 'center', gap: space.sm, flexWrap: 'wrap' },
-  large: type.largeMetric,
+  status: { color: colors.blueLight },
+  complete: { color: colors.success },
   up: { transform: [{ rotate: '180deg' }] },
-  time: { fontSize: 22, lineHeight: 28, fontFamily: fonts.metric, fontVariant: ['tabular-nums'], color: colors.text },
+  time: { fontSize: 32, lineHeight: 36, fontFamily: fonts.metric, fontVariant: ['tabular-nums'], color: colors.text },
+  compactTime: { fontSize: 28, lineHeight: 32 },
   actions: { flexShrink: 1, flexDirection: 'row', flexWrap: 'wrap', gap: 4 },
 });

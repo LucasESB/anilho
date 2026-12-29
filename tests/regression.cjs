@@ -7,7 +7,7 @@ const { tmpdir } = require('node:os');
 const { storage } = require('./sqlite.cjs');
 const workout = require('../src/workout.ts');
 const { calendarFrequency, dayStart, periodTotals } = require('../src/progress.ts');
-const { watchRestDeadline } = require('../src/restClock.ts');
+const { spokenDuration, watchRestDeadline } = require('../src/restClock.ts');
 const { DraftWrites } = require('../src/draftWrites.ts');
 const { reorderWindow } = require('../src/reorderWindow.ts');
 const { Operations } = require('../src/operations.ts');
@@ -154,7 +154,15 @@ test('F treino, métricas, revisão parcial e nova sessão',async t=>{
   const state=await api.loadWorkout();
   assert.equal(workout.suggestPlan(state.plans,state.activity,state.objectives[0]).id,2);
   const {diff}=await api.reviewPlan(id);
-  const selection={keys:diff.changes.map(c=>c.key).filter(k=>k!==extra.id),goals:{}};
+  const unchanged = { keys: [], goals: {} };
+  const beforeReview = state.plans.find(plan => plan.id === 1);
+  await assert.rejects(api.updateFromWorkout(id, unchanged), /Selecione uma alteração/);
+  assert.deepEqual((await api.loadWorkout()).plans.find(plan => plan.id === 1), beforeReview);
+  assert.deepEqual(await api.loadHistoryEntry(id), history);
+  const selection={
+    keys:diff.changes.map(c=>c.key).filter(k=>k!==extra.id),
+    goals:{ [avulsa.id]: input('0','11') },
+  };
   const results=await Promise.all([api.updateFromWorkout(id,selection),api.updateFromWorkout(id,selection)]);
   assert.ok(results[0]);
   assert.equal(results[1],null);
@@ -163,7 +171,7 @@ test('F treino, métricas, revisão parcial e nova sessão',async t=>{
   const next=await api.startWorkout(1);
   t.mock.timers.tick(1000);
   assert.deepEqual(next.exercises.map(e=>[e.libraryId,e.guidance,e.note]),[[2,'Guia 2',null],[3,null,null]]);
-  assert.deepEqual(next.sets.map(s=>[s.targetGrams,s.targetReps]),[[4000,8],[null,8],[null,8]]);
+  assert.deepEqual(next.sets.map(s=>[s.targetGrams,s.targetReps]),[[4000,8],[null,8],[0,11]]);
   assert.deepEqual((await api.loadPrevious(next.id)).get(3),{grams:32500,reps:9,note:'Nota'});
   await api.setExerciseSkipped(next.id,0,true);
   await api.finishWorkout(next.id,'partial');
@@ -702,6 +710,13 @@ test('C05 permite descartar sessão vazia sem exercícios pulados', async t => {
   f.check();
 });
 
+test('E10 tempo falado usa unidades e plural em vez de separar os dígitos', () => {
+  assert.equal(spokenDuration(0), '0 segundos');
+  assert.equal(spokenDuration(1), '1 segundo');
+  assert.equal(spokenDuration(60), '1 minuto');
+  assert.equal(spokenDuration(121), '2 minutos e 1 segundo');
+});
+
 test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e pausado', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const ts = require('typescript');
@@ -722,14 +737,23 @@ test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e p
       ['colors','fonts','radius','size','space','type'].map(key => [key, {}]));
     return {default:name};
   });
-  const label = (rest, now) => {
+  const render = (rest, now) => {
     t.mock.timers.setTime(now);
-    return JSON.stringify(exports.RestTimer({ rest, preview: '', busy: false }));
+    return exports.RestTimer({ rest, preview: '', busy: false });
   };
-  assert.match(label({source:1, endsAt:61000}, 1000), /Descanso, 01:00/);
-  assert.match(label({source:1, pausedMs:31000}, 90000), /Pausado, 00:31/);
-  assert.match(label({source:1, endsAt:61000}, 90000), /Descanso concluído.*00:00/);
-  assert.match(label({source:1, endsAt:61000, short:true}, 61000), /Pausa curta concluída.*00:00/);
+  const check = (rest, now, status, spoken, visible, hasActions) => {
+    const tree = render(rest, now);
+    const [control, actions] = tree.children[0].children;
+    assert.equal(control.accessibilityLabel, status);
+    assert.equal(control.accessibilityValue.text, spoken);
+    assert.equal(control.accessibilityLiveRegion, 'none');
+    assert.equal(control.children[0].children[1].children, visible);
+    assert.equal(Boolean(actions), hasActions);
+  };
+  check({source:1, endsAt:61000}, 1000, 'Descanso', '1 minuto', '01:00', true);
+  check({source:1, pausedMs:31000}, 90000, 'Descanso pausado', '31 segundos', '00:31', true);
+  check({source:1, endsAt:61000}, 90000, 'Descanso concluído', '0 segundos', '00:00', false);
+  check({source:1, endsAt:61000, short:true}, 61000, 'Pausa curta concluída', '0 segundos', '00:00', false);
 });
 
 test('T métodos, bloqueios e circuito entre voltas',async t=>{

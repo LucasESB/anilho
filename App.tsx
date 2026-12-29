@@ -7,7 +7,7 @@ import type { Selection } from './src/planChanges';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode, type Ref } from 'react';
 import {
   AccessibilityInfo, Alert, AppState, BackHandler, Image, Keyboard, KeyboardAvoidingView,
-  type LayoutChangeEvent, FlatList, Platform, ScrollView, SectionList, StyleSheet, Switch, TextInput, useWindowDimensions, Vibration, View,
+  type LayoutChangeEvent, FlatList, Platform, ScrollView, SectionList, StyleSheet, Switch, Text, TextInput, useWindowDimensions, Vibration, View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -45,7 +45,7 @@ import Play from 'lucide-react-native/icons/play';
 import Search from 'lucide-react-native/icons/search';
 import Trash2 from 'lucide-react-native/icons/trash-2';
 import X from 'lucide-react-native/icons/x';
-import { useActionTimeout, Touch, Panel, Field, MotionSettings, Reveal, Button, Copy, Heading, Progress } from './src/ui';
+import { announceWorkoutFeedback, focusForScreenReader, useActionTimeout, Touch, Panel, Field, MotionSettings, Reveal, Button, Copy, Heading, Progress } from './src/ui';
 import { ReorderList } from './src/ReorderList';
 import { exerciseSettings, exerciseSummary, moveItem, previousSettings, resizeSets } from './src/planEditor';
 import { CadenceGuide } from './src/CadenceGuide';
@@ -53,6 +53,7 @@ import { FrequencyCalendar, PeriodOverview, RecordLabel, SessionSummary } from '
 import { dayStart, durationText, historyGroup, volumeText } from './src/progress';
 import { ExerciseHistoryChart } from './src/ExerciseHistoryChart';
 import { RestCountdown, RestTimer, useRestRunning } from './src/RestTimer';
+import { spokenDuration } from './src/restClock';
 import { CadenceError, addExercise, lastTraditionalSet, removeExtra, updateExtraRest } from './src/storage';
 import { canRemoveExtra, validateExtra, type ExtraInput } from './src/workout';
 import { colors, fonts, motion, radius, size, space, type } from './src/theme';
@@ -138,6 +139,10 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   const [reviewState, setReviewState] = useState<'open' | 'kept' | 'saved'>('open');
   const [reviewSelection, setReviewSelection] = useState<Selection>();
   const [summary, setSummary] = useState<WorkoutReport>();
+  const summaryHeading = useRef<ComponentRef<typeof Text>>(null);
+  useEffect(() => {
+    if (screen === 'summary') focusForScreenReader(() => summaryHeading.current);
+  }, [screen]);
   const [history, setHistory] = useState<HistoryIndexEntry[]>([]);
   const [historyPages, setHistoryPages] = useState(1);
   const [historyReports, setHistoryReports] = useState(() => new Map<number, WorkoutListReport>());
@@ -511,7 +516,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
     content = (
       <ScrollView contentContainerStyle={styles.home} style={styles.flex}>
         <View style={styles.symbolBox}><Check size={28} color={colors.success} accessible={false} /></View>
-        <Heading style={styles.hero}>{summary.done === summary.total ? 'Treino concluído' : 'Treino finalizado'}</Heading>
+        <Heading ref={summaryHeading} style={styles.hero}>{summary.done === summary.total ? 'Treino concluído' : 'Treino finalizado'}</Heading>
         <Copy>Treino salvo neste aparelho. Em Ver detalhes, confira as séries que registrou.</Copy>
         <SessionSummary entry={summary} />
         {reviewState === 'open' && <PlanReview key={summary.id} id={summary.id} perform={perform} busy={busy || failed}
@@ -534,10 +539,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
     content = <ExerciseHistory exercise={statisticsExercise} onBack={goBack} backLabel="Voltar à evolução"
       initialPeriod={statisticsPeriod} />;
   } else if (screen === 'history') {
-    content = <WorkoutHistory range={historyRange} onRange={setHistoryRange} entries={history} planId={historyPlan} objective={historyObjective}
-      pages={historyPages} onPages={setHistoryPages} reports={historyReports} setReports={setHistoryReports}
-      onPlan={setHistoryPlan} onObjective={setHistoryObjective}
-      onBack={goBack} onOpen={openEntry} busy={busy || failed} />;
+    content = null;
   } else if (screen === 'detail' && detail) {
     content = (
       <View style={styles.flex}>
@@ -613,7 +615,19 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       <Button compact label={plans ? 'Recarregar dados' : 'Tentar novamente'} onPress={recovery.retry} />
       {!!plans && !restricted && <Button compact label="Voltar" onPress={leaveRecovery} />}
     </View>}
-    <Reveal key={screen} duration={motion.screen} style={styles.flex}>{content}</Reveal>
+    {sectionScreen === 'history' ? <View style={styles.flex}>
+      <View style={styles.flex} pointerEvents={screen === 'detail' ? 'none' : 'auto'}
+        accessibilityElementsHidden={screen === 'detail'}
+        importantForAccessibility={screen === 'detail' ? 'no-hide-descendants' : 'auto'}>
+        <WorkoutHistory range={historyRange} onRange={setHistoryRange} entries={history} planId={historyPlan} objective={historyObjective}
+          pages={historyPages} onPages={setHistoryPages} reports={historyReports} setReports={setHistoryReports}
+          onPlan={setHistoryPlan} onObjective={setHistoryObjective}
+          onBack={goBack} onOpen={openEntry} busy={busy || failed || screen === 'detail'} covered={screen === 'detail'} />
+      </View>
+      {screen === 'detail' && <View style={[StyleSheet.absoluteFill, styles.historyDetail]}>
+        <Reveal duration={motion.screen} style={styles.flex}>{content}</Reveal>
+      </View>}
+    </View> : <Reveal key={screen} duration={motion.screen} style={styles.flex}>{content}</Reveal>}
     {session && screen === 'objective' && <View style={styles.footer}>
       <Copy>{session.name} · {session.objective || 'Sem objetivo'}</Copy>
       <Button primary icon={Play} label="Retomar treino" onPress={() => openWorkout(session.planId)} />
@@ -675,17 +689,47 @@ const quickPeriods = [
   { value: '90days', label: '90 dias' }, { value: 'all', label: 'Tudo' },
 ] as const;
 
-function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onPages, reports, setReports, onPlan, onObjective, onBack, onOpen, busy }: {
+function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onPages, reports, setReports, onPlan, onObjective, onBack, onOpen, busy, covered }: {
   entries: HistoryIndexEntry[]; range: HistoryRange; onRange: (range: HistoryRange) => void;
   planId?: number; objective?: string; onPlan: (id?: number) => void;
   pages: number; onPages: (count: number) => void;
   reports: Map<number, WorkoutListReport>;
   setReports: (update: (previous: Map<number, WorkoutListReport>) => Map<number, WorkoutListReport>) => void;
-  onObjective: (name?: string) => void; onBack: () => void; onOpen: (entry: WorkoutListReport) => void; busy: boolean;
+  onObjective: (name?: string) => void; onBack: () => void; onOpen: (entry: WorkoutListReport) => void;
+  busy: boolean; covered: boolean;
 }) {
   const { width, fontScale } = useWindowDimensions();
   const [filters, setFilters] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const list = useRef<SectionList<WorkoutListReport>>(null);
+  const heading = useRef<ComponentRef<typeof Text>>(null);
+  const itemRefs = useRef(new Map<number, ComponentRef<typeof View>>());
+  const scrollY = useRef(0);
+  const origin = useRef<{ id: number; y: number } | null>(null);
+  const wasCovered = useRef(false);
+  useEffect(() => {
+    if (covered) {
+      wasCovered.current = true;
+      return;
+    }
+    const target = origin.current;
+    if (busy || !wasCovered.current || !target) return;
+    let current = true;
+    let focusFrame: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      list.current?.getScrollResponder()?.scrollTo({ y: target.y, animated: false });
+      focusFrame = requestAnimationFrame(() => {
+        focusForScreenReader(() => current ? itemRefs.current.get(target.id) ?? heading.current : null);
+        wasCovered.current = false;
+        origin.current = null;
+      });
+    });
+    return () => {
+      current = false;
+      cancelAnimationFrame(frame);
+      if (focusFrame !== undefined) cancelAnimationFrame(focusFrame);
+    };
+  }, [busy, covered]);
   const updateRange = (next: HistoryRange) => { onPages(1); onRange(next); setLoadError(false); };
   const { planOptions, objectives } = useMemo(() => {
     const plans = new Map<number, string>();
@@ -718,7 +762,7 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
   const missing = useMemo(() => visible.filter(entry => !reports.has(entry.id)).slice(0, historyPageSize).map(entry => entry.id),
     [visible, reports]);
   useEffect(() => {
-    if (!missing.length || loadError) return;
+    if (covered || !missing.length || loadError) return;
     const request = new AbortController();
     void loadHistoryPage(missing, request.signal).then(result => {
       if (request.signal.aborted) return;
@@ -729,7 +773,7 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
       setReports(previous => new Map([...previous, ...result.map(entry => [entry.id, entry] as const)]));
     }).catch(() => { if (!request.signal.aborted) setLoadError(true); });
     return () => request.abort();
-  }, [missing, loadError, setReports]);
+  }, [covered, missing, loadError, setReports]);
   for (const entry of visible) {
     const report = reports.get(entry.id);
     if (!report) continue;
@@ -742,11 +786,13 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
   return <View style={styles.flex}>
     <View style={styles.activeHeader}>
       <Button variant="ghost" iconOnly compact label="Voltar" icon={ArrowLeft} onPress={onBack} />
-      <Heading style={[styles.sectionTitle, styles.flex]}>Histórico</Heading>
+      <Heading ref={heading} style={[styles.sectionTitle, styles.flex]}>Histórico</Heading>
       <Button compact iconOnly={width / fontScale < 360} icon={calendar ? List : CalendarDays} label={calendar ? 'Lista' : 'Calendário'}
         onPress={() => updateRange(calendar ? { period: range.period } : { period: range.period, month: now })} />
     </View>
-    <SectionList sections={[...sections].map(([title, data]) => ({ key: title, title, data }))}
+    <SectionList ref={list} sections={[...sections].map(([title, data]) => ({ key: title, title, data }))}
+      scrollEnabled={!covered} scrollEventThrottle={16}
+      onScroll={event => { scrollY.current = event.nativeEvent.contentOffset.y; }}
       keyExtractor={entry => String(entry.id)} contentContainerStyle={styles.historyList}
       stickySectionHeadersEnabled={false}
       ListHeaderComponent={entries.length > 0 ? <View style={styles.group}>
@@ -783,7 +829,14 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
         : visible.length < count ? <Button label="Carregar mais treinos" disabled={busy} onPress={() => onPages(pages + 1)} /> : undefined}
       renderSectionHeader={({ section }) => <Heading style={[styles.sectionTitle, styles.historyMonth]}>{section.title}</Heading>}
       renderItem={({ item }) => <Touch accessibilityRole="button" disabled={busy}
-        onPress={() => onOpen(item)} style={({ pressed }) => [styles.card, styles.objectiveCard, styles.historyItem, pressed && styles.pressed]}>
+        ref={node => {
+          if (node) itemRefs.current.set(item.id, node);
+          else itemRefs.current.delete(item.id);
+        }}
+        onPress={() => {
+          origin.current = { id: item.id, y: Math.max(0, scrollY.current) };
+          onOpen(item);
+        }} style={({ pressed }) => [styles.card, styles.objectiveCard, styles.historyItem, pressed && styles.pressed]}>
         <View style={[styles.flex, styles.historyCardText]}>
           <Copy>{formatDate(item.endedAt)}</Copy>
           <Heading style={styles.sectionTitle}>{item.name}</Heading>
@@ -906,19 +959,46 @@ function NoteEditor({ note, close: dismiss, save, busy, recovery }: {
   </LibrarySheet>;
 }
 
-function LibrarySheet({ title, close, children, footer }: {
+function LibrarySheet({ title, close, children, footer, page, initialScrollY = 0, onScrollY, returnFocus }: {
   title: string; close: () => void; children: ReactNode; footer?: ReactNode;
+  page?: string; initialScrollY?: number; onScrollY?: (y: number) => void;
+  returnFocus?: () => ComponentRef<typeof View> | null;
 }) {
-  return <Panel transparent animationType="fade" onRequestClose={close}>
+  const heading = useRef<ComponentRef<typeof Text>>(null);
+  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const restoredScroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const previousPage = useRef(page);
+  useEffect(() => {
+    if (previousPage.current === page) return;
+    previousPage.current = page;
+    if (returnFocus) return;
+    let current = true;
+    focusForScreenReader(() => current ? heading.current : null);
+    return () => { current = false; };
+  }, [page, returnFocus]);
+  return <Panel transparent animationType="fade" onRequestClose={close} initialFocus={heading}>
     <KeyboardAvoidingView style={styles.sheetBackdrop} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <Touch accessible={false} style={StyleSheet.absoluteFill} onPress={close} />
       <SafeAreaView accessibilityViewIsModal edges={['bottom']} style={styles.sheet}>
         <View style={styles.handle} />
         <View style={styles.tableTitle}>
-          <Heading style={[styles.sectionTitle, styles.flex]}>{title}</Heading>
+          <Heading ref={heading} style={[styles.sectionTitle, styles.flex]}>{title}</Heading>
           <Button compact iconOnly icon={X} label="Fechar" onPress={close} />
         </View>
-        <ScrollView style={{ flexShrink: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.group}>{children}</ScrollView>
+        <ScrollView ref={scroll} key={page} style={{ flexShrink: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.group}
+          contentOffset={page ? { x: 0, y: initialScrollY } : undefined}
+          scrollEventThrottle={16} onScroll={onScrollY && (event => onScrollY(event.nativeEvent.contentOffset.y))}
+          onContentSizeChange={returnFocus && (() => {
+            const view = scroll.current;
+            if (!view || restoredScroll.current === view) return;
+            restoredScroll.current = view;
+            view.scrollTo({ y: initialScrollY, animated: false });
+            requestAnimationFrame(() => {
+              focusForScreenReader(() => scroll.current === view ? returnFocus() ?? heading.current : null);
+            });
+          })}>
+          {children}
+        </ScrollView>
         {footer}
       </SafeAreaView>
     </KeyboardAvoidingView>
@@ -960,8 +1040,16 @@ function PlanPreview({ plan, stats, close, onStart, busy, session }: {
     <Button primary icon={Play} disabled={busy} label={session ? 'Retomar ' + session.name : 'Iniciar treino'}
       onPress={() => { close(); onStart(session?.planId ?? plan.id); }} />
   }>
+    <PlanPreviewContent plan={plan} stats={stats} canStart={!!onStart} session={session} />
+  </LibrarySheet>;
+}
+
+function PlanPreviewContent({ plan, stats, canStart, session }: {
+  plan: Plan; stats?: PlanActivity; canStart: boolean; session?: Session | null;
+}) {
+  return <>
     <PlanInfo plan={plan} stats={stats} showObjective />
-    {onStart && <Copy>{session ? 'Você já tem um treino em andamento. Finalize esse treino antes de iniciar outro.'
+    {canStart && <Copy>{session ? 'Você já tem um treino em andamento. Finalize esse treino antes de iniciar outro.'
       : 'Durante o treino, você pode ajustar a carga e as repetições sem alterar a ficha.'}</Copy>}
     {plan.exercises.map((exercise, index) => {
       const circuit = circuitFor(plan.circuits, exercise.position);
@@ -983,7 +1071,7 @@ function PlanPreview({ plan, stats, close, onStart, busy, session }: {
         </View>
       </View>;
     })}
-  </LibrarySheet>;
+  </>;
 }
 
 function ArchivedPlans({ plans, blockedPlans, activity, busy, onBack, onRestore, onDuplicate }: Pick<LibraryProps, 'plans' | 'activity' | 'busy'> & {
@@ -1022,7 +1110,13 @@ function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, act
   onSelect: (id: number | null) => void; onCreate: () => void; onCreatePlan: (id?: number) => void;
 }) {
   const [panel, setPanel] = useState<'create' | 'choose' | Plan>();
-  const close = () => setPanel(undefined);
+  const [chosenPreview, setChosenPreview] = useState<Plan>();
+  const chooserOffset = useRef(0);
+  const restoreChooserOffset = useRef(0);
+  const chooserOrigin = useRef<number | null>(null);
+  const chooserOriginRow = useRef<ComponentRef<typeof View>>(null);
+  const returnToChooserRow = useCallback(() => chooserOriginRow.current, []);
+  const close = () => { setPanel(undefined); setChosenPreview(undefined); };
   const recent = suggestPlan(plans, activity);
   const preferred = objectives.find(item =>
     (last ? item.id === last.objectiveId : item.autoSequence) &&
@@ -1061,12 +1155,17 @@ function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, act
         <Button primary disabled={busy} icon={Play} label="Retomar treino" onPress={() => onStart(session.planId)} />
       </View> : !featured ? <View style={[styles.card, styles.featured]}>
         <Heading>Crie sua ficha</Heading>
-        <Copy style={[type.body, { color: colors.text }]}>Monte sua ficha e treine offline. Seus dados ficam neste aparelho.</Copy>
+        <Copy style={[type.body, { color: colors.text }]}>Adicione exercícios da biblioteca e treine offline. Você pode criar a ficha sem objetivo.</Copy>
         <Button primary disabled={busy} icon={Plus} label="Criar ficha" onPress={() => onCreatePlan()} />
       </View> : <View style={[styles.card, styles.featured]}>
         <View style={styles.tableTitle}>
           <Copy style={[styles.blue, styles.flex]}>Próximo treino</Copy>
-          {plans.length > 1 && <Button variant="ghost" compact label="Trocar treino" onPress={() => setPanel('choose')} />}
+          {plans.length > 1 && <Button variant="ghost" compact label="Trocar treino" onPress={() => {
+            chooserOffset.current = 0;
+            restoreChooserOffset.current = 0;
+            chooserOrigin.current = null;
+            setPanel('choose');
+          }} />}
         </View>
         <Touch accessibilityRole="button" accessibilityLabel={'Ver prévia de ' + featured.name}
           onPress={() => setPanel(featured)} style={({ pressed }) => [styles.group, pressed && styles.pressed]}>
@@ -1088,7 +1187,10 @@ function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, act
         <Heading style={[styles.sectionTitle, styles.flex]}>Meus objetivos</Heading>
         <Button compact iconOnly icon={Plus} label="Criar ficha ou objetivo" disabled={busy} onPress={() => setPanel('create')} />
       </View>
-      {!objectives.length && <Copy>Toque em + para criar um objetivo, como Hipertrofia, e reunir suas fichas nele.</Copy>}
+      {!objectives.length && <View style={styles.group}>
+        <Copy>Use um objetivo, como Hipertrofia, para reunir fichas relacionadas.</Copy>
+        <Button variant="outline" compact icon={Plus} label="Criar objetivo" disabled={busy} onPress={onCreate} />
+      </View>}
       {cards.map(({ id, name }) => {
         const members = plans.filter(plan => plan.objectiveId === id);
         if (id !== null && members.length === 0) return <View key={id} style={styles.card}>
@@ -1120,14 +1222,29 @@ function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, act
       <SheetItem label="Criar ficha" icon={ClipboardList} onPress={() => { close(); onCreatePlan(); }} />
       <SheetItem label="Cadastrar objetivo" icon={Plus} onPress={() => { close(); onCreate(); }} />
     </LibrarySheet>}
-    {panel === 'choose' && <LibrarySheet title="Trocar treino" close={close}>
-      {cards.map(card => {
+    {panel === 'choose' && <LibrarySheet title={chosenPreview?.name ?? 'Trocar treino'}
+      page={chosenPreview ? 'preview' : 'choose'} initialScrollY={chosenPreview ? 0 : restoreChooserOffset.current}
+      onScrollY={chosenPreview ? undefined : y => { chooserOffset.current = y; }}
+      returnFocus={!chosenPreview && chooserOrigin.current !== null ? returnToChooserRow : undefined}
+      close={chosenPreview ? () => setChosenPreview(undefined) : close}
+      footer={chosenPreview && <View style={styles.group}>
+        <Button primary icon={Play} disabled={busy} label={session ? 'Retomar ' + session.name : 'Iniciar treino'}
+          onPress={() => { close(); onStart(session?.planId ?? chosenPreview.id); }} />
+        <Button variant="ghost" compact label="Voltar à escolha" onPress={() => setChosenPreview(undefined)} />
+      </View>}>
+      {chosenPreview ? <PlanPreviewContent plan={chosenPreview} canStart session={session}
+        stats={activity.find(item => item.planId === chosenPreview.id)} /> : cards.map(card => {
         const members = plans.filter(plan => plan.objectiveId === card.id);
         return members.length ? <View key={card.id ?? 'unassigned'} style={styles.group}>
           <Copy style={styles.blue}>{card.name}</Copy>
           {members.map(plan => <View key={plan.id} style={styles.tableTitle}>
             <Touch accessibilityRole="button" accessibilityLabel={'Ver prévia de ' + plan.name + ', ' + card.name}
-              style={[styles.flex, styles.planPreviewToggle]} onPress={() => setPanel(plan)}>
+              ref={chooserOrigin.current === plan.id ? chooserOriginRow : undefined}
+              style={[styles.flex, styles.planPreviewToggle]} onPress={() => {
+                restoreChooserOffset.current = Math.max(0, chooserOffset.current);
+                chooserOrigin.current = plan.id;
+                setChosenPreview(plan);
+              }}>
               <Copy style={styles.strong}>{plan.name}</Copy>
               <Copy>Ver prévia · {seriesCount(plan)} {seriesCount(plan) === 1 ? 'série' : 'séries'}</Copy>
             </Touch>
@@ -1471,13 +1588,14 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
     </View>;
   }
 
-  return <Panel animationType="slide" onRequestClose={close}>
-    <SafeAreaView style={styles.safe}>
+  const heading = useRef<ComponentRef<typeof Text>>(null);
+  return <Panel animationType="slide" onRequestClose={close} initialFocus={heading}>
+    <SafeAreaView accessibilityViewIsModal style={styles.safe}>
       {historyExercise ? <ExerciseHistory key={historyExercise.id} exercise={historyExercise} onBack={close} /> :
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <View style={styles.activeHeader}>
           <Button iconOnly compact label={replacing ? 'Cancelar substituição' : form ? 'Voltar à biblioteca' : 'Voltar'} icon={ArrowLeft} onPress={close} />
-          <Heading style={[styles.sectionTitle, styles.flex]}>
+          <Heading ref={heading} style={[styles.sectionTitle, styles.flex]}>
             {replacing ? 'Substituir exercício' : form ? form.id === undefined ? 'Cadastrar exercício' : 'Definir grupo muscular' : 'Biblioteca de exercícios'}
           </Heading>
         </View>
@@ -1527,22 +1645,22 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple 
               <Copy style={group === filter ? styles.selectedLabel : styles.numbers}>{group ? MUSCLE_GROUPS[group] : 'Todos'}</Copy>
             </Touch>)}
           </ScrollView>}
-          {!!recentItems.length && <View style={styles.group}>
-            <Heading style={styles.sectionTitle}>Exercícios recentes</Heading>
-            {recentItems.map(exerciseRow)}
-          </View>}
           {loadError && <>
             <Copy style={styles.error} accessibilityRole="alert">Não foi possível abrir a biblioteca.</Copy>
             <Button label="Tentar novamente" onPress={() => { setLoadError(false); setAttempt(attempt + 1); }} />
           </>}
           {!items && !loadError && <Copy>Carregando exercícios…</Copy>}
-          {matches?.length === 0 && (named?.length ? <Button compact label="Buscar em todos os grupos" onPress={() => setFilter(undefined)} /> : <Copy>{replacing ? "Nenhum outro exercício encontrado." : "Não encontrou o exercício? Confira o nome ou cadastre um novo."}</Copy>)}
+           {matches?.length === 0 && (named?.length ? <Button compact label="Buscar em todos os grupos" onPress={() => setFilter(undefined)} /> : <Copy>{replacing ? "Nenhum outro exercício encontrado." : "Nenhum exercício encontrado com este nome."}</Copy>)}
           {!replacing && items && <Button primary={!named?.length}
-            label={key && named?.length === 0 ? `Cadastrar “${query.trim()}”` : 'Cadastrar exercício'}
+             label={key && named?.length === 0 ? `Cadastrar “${query.trim()}”` : 'Cadastrar novo exercício'}
             onPress={() => {
               Keyboard.dismiss();
               setForm({ name: query.trim() });
             }} />}
+           {!!recentItems.length && <View style={styles.group}>
+             <Heading style={styles.sectionTitle}>Exercícios recentes</Heading>
+             {recentItems.map(exerciseRow)}
+           </View>}
           </>}
           </View>} />
         {multiple && !form && <View style={styles.footer}>
@@ -2234,7 +2352,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
             </View>
             {methodKey === exercise.key && <>
             {!method && <View style={styles.group}>
-              <Copy>Escolha um método para a última série.</Copy>
+              <Copy>Na última série, o drop set usa reduções de carga, o rest-pause usa blocos com pausas curtas e o super slow orienta a velocidade do movimento.</Copy>
               <Button compact label="Drop set" onPress={() => edit(exercise.key, {
                 drops: [{ kg: '', reps: plannedSet(exercise, setCount - 1).reps }],
               })} />
@@ -2387,7 +2505,7 @@ const loadSteps = [500, 1000, 1250, 2500, 5000, 10000].map(value => ({
 
 function RegistrationFeedback({ message }: { message: string }) {
   return <Reveal style={styles.flex} duration={motion.feedback}>
-    <Copy style={[styles.label, styles.success]}>{message}</Copy>
+    <Copy numberOfLines={2} accessibilityLabel={message} style={[styles.label, styles.success]}>{message}</Copy>
   </Reveal>;
 }
 
@@ -2552,6 +2670,18 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
   const [extra, setExtra] = useState<{ item: LibraryExercise; last: SetValues | null }>();
   const [editingRest, setEditingRest] = useState(false);
   const [consulting, setConsulting] = useState(false);
+  const exerciseMenu = useRef<ComponentRef<typeof View>>(null);
+  const workoutMenu = useRef<ComponentRef<typeof View>>(null);
+  const consultButton = useRef<ComponentRef<typeof View>>(null);
+  const addButton = useRef<ComponentRef<typeof View>>(null);
+  const editRestButton = useRef<ComponentRef<typeof View>>(null);
+  const exerciseListHeading = useRef<ComponentRef<typeof Text>>(null);
+  const exerciseHeading = useRef<ComponentRef<typeof Text>>(null);
+  const workoutAction = useRef<ComponentRef<typeof View>>(null);
+  const registrationContext = useRef<ComponentRef<typeof Text>>(null);
+  const undoButton = useRef<ComponentRef<typeof View>>(null);
+  const [focusRevision, requestWorkoutFocus] = useState(0);
+  const focusUndo = useRef(false);
   const [drafts, setDrafts] = useState<Record<number, SetInput>>({});
   const [unsaved, setUnsaved] = useState<Record<number, SetInput | undefined>>({});
   const [error, setError] = useState<{ field: keyof SetInput; message: string }>();
@@ -2579,7 +2709,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
   }, [removed, undoDelay]);
   const [undo, setUndo] = useState<{ setId: number; step: number; completedAt: number }>();
   const [vibrateOnRest, setVibrateOnRest] = useState<boolean>();
-  const observedRest = useRef<number | undefined>(undefined);
+  const observedRest = useRef<{ source: number; deadline: number; announced: boolean } | undefined>(undefined);
   useEffect(() => {
     let mounted = true;
     void AsyncStorage.getItem(restVibrationKey).then((value) => {
@@ -2591,21 +2721,23 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
   }, []);
   const deadline = rest && 'endsAt' in rest ? rest.endsAt : undefined;
   useEffect(() => {
-    if (deadline === undefined) {
+    if (!rest || deadline === undefined) {
       observedRest.current = undefined;
-    } else if (restRunning) {
-      if (deadline > Date.now()) observedRest.current = deadline;
-    } else if (observedRest.current === deadline) {
-      observedRest.current = undefined;
-      if (AppState.currentState === 'active') {
-        const set = session.sets.find((item) => item.id === rest?.source);
-        const step = set && currentStep(set);
-        AccessibilityInfo.announceForAccessibility(rest?.short && set && step
-          ? `Pausa curta concluída. ${methodStage(set, step.step)} disponível.` : 'Descanso concluído.');
-        if (vibrateOnRest) Vibration.vibrate(300);
-      }
+      return;
     }
-  }, [deadline, restRunning, vibrateOnRest, rest, session.sets]);
+    const observed = observedRest.current;
+    if (observed?.source !== rest.source || observed.deadline !== deadline) {
+      if (restRunning && deadline > Date.now()) {
+        observedRest.current = { source: rest.source, deadline, announced: false };
+      }
+      return;
+    }
+    if (restRunning || observed.announced) return;
+    observed.announced = true;
+    if (AppState.currentState !== 'active') return;
+    announceWorkoutFeedback(rest.short ? 'Pausa curta concluída. Próximo bloco disponível.' : 'Descanso concluído.');
+    if (vibrateOnRest) Vibration.vibrate(300);
+  }, [deadline, restRunning, vibrateOnRest, rest]);
   useEffect(() => {
     if (!undo) return;
     const timeout = setTimeout(() => setUndo(undefined), undoDelay);
@@ -2669,6 +2801,42 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     ? loadTargets(rows, row).filter(set => !drafts[set.id]).map(set => set.id) : [];
   const editableSets = canEditSets(session, selected);
   const displayRows = row ? [row, ...rows.filter(set => set.id !== row.id)] : rows;
+  const panel = options || editingNote || replacing ? 'exercise'
+    : order ? 'order' : adding || extra ? 'add' : editingRest ? 'rest' : consulting ? 'history' : null;
+  const previousFocus = useRef({ panel, showExercises, shortPause, revision: -1 });
+  const pendingFocus = useRef<(() => ComponentRef<typeof View> | ComponentRef<typeof Text> | null) | null>(null);
+
+  useEffect(() => {
+    const previous = previousFocus.current;
+    previousFocus.current = { panel, showExercises, shortPause, revision: focusRevision };
+    if (panel) {
+      pendingFocus.current = null;
+      return;
+    }
+    const workoutTarget = () => showExercises ? exerciseListHeading.current
+      : workoutAction.current ?? (shortPause ? registrationContext.current : null) ?? exerciseHeading.current;
+    const shortPauseEnded = previous.shortPause && !shortPause && !showExercises;
+    if (previous.showExercises !== showExercises || previous.revision !== focusRevision || shortPauseEnded) {
+      pendingFocus.current = focusUndo.current && !showExercises
+        ? () => undoButton.current ?? workoutTarget() : workoutTarget;
+      focusUndo.current = false;
+    } else if (previous.panel) {
+      const opener = {
+        exercise: exerciseMenu, order: workoutMenu, add: addButton, rest: editRestButton, history: consultButton,
+      }[previous.panel];
+      pendingFocus.current = () => opener?.current ?? workoutTarget();
+    }
+    if (busy || keyboardOpen || !pendingFocus.current) return;
+    const target = pendingFocus.current;
+    let current = true;
+    // Wait for the native modal dismissal before focusing the underlying screen.
+    const timer = setTimeout(() => {
+      pendingFocus.current = null;
+      focusForScreenReader(() => current && !kgInput.current?.isFocused() && !repsInput.current?.isFocused()
+        ? target() : null);
+    }, 350);
+    return () => { current = false; clearTimeout(timer); };
+  }, [panel, showExercises, shortPause, focusRevision, busy, keyboardOpen]);
 
   useEffect(() => {
     scroll.current?.scrollTo({ y: 0, animated: false });
@@ -2764,12 +2932,25 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
       setSelectedRound(undefined);
       setReviewRounds(false);
       setRowId(pending?.id);
-      AccessibilityInfo.announceForAccessibility(isSetComplete(saved)
-        ? (personalRecord ? 'Série concluída. Novo recorde pessoal.' : 'Série concluída.') +
-          (reviewSkipped ? ' Revise os exercícios pulados.' : '')
-        : next.rest?.short && next.rest.source === saved.id
-          ? `${methodStage(saved, step)} registrado. Pausa curta de ${saved.restPauseSeconds} segundos.`
-          : `Etapa registrada. A seguir, ${methodStage(saved, step + 1).toLocaleLowerCase('pt-BR')}.`);
+      requestWorkoutFocus(value => value + 1);
+      const nextExercise = pending && next.exercises.find(item => item.position === pending.exercise);
+      const nextSeries = pending && nextExercise
+        ? ` A seguir, ${nextExercise.name}, ${circuitFor(next.circuits, pending.exercise) ? 'volta' : 'série'} ${pending.number}.`
+        : '';
+      const values = step === 0 ? saved : saved.drops.find(item => item.step === step);
+      const recorded = values
+        ? ` ${values.reps} ${values.reps === 1 ? 'repetição' : 'repetições'}, ${values.grams === null ? 'carga em branco'
+          : `${formatKg(values.grams)} ${values.grams === 1000 ? 'quilograma' : 'quilogramas'}`}.`
+        : '';
+      const seriesName = `${circuitFor(next.circuits, saved.exercise) ? `Volta ${saved.number}` : `Série ${saved.number}`}`;
+      const feedback = isSetComplete(saved)
+        ? `${seriesName} concluída.${recorded}${personalRecord ? ' Novo recorde pessoal.' : ''}` +
+          (reviewSkipped ? ' Revise os exercícios pulados.' : nextSeries)
+        : `Registro salvo para ${methodStage(saved, step).toLocaleLowerCase('pt-BR')}.${recorded}` +
+          (next.rest?.short && next.rest.source === saved.id
+            ? ` Pausa curta de ${spokenDuration(saved.restPauseSeconds ?? 0)}.`
+            : ` A seguir, ${methodStage(saved, step + 1).toLocaleLowerCase('pt-BR')}.`);
+      announceWorkoutFeedback(feedback);
     });
   }
 
@@ -2777,6 +2958,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     if (busy) return;
     Keyboard.dismiss();
     select(position);
+    requestWorkoutFocus(value => value + 1);
     setReviewId(undefined);
     setRecordNotice(undefined);
     const destination = circuitFor(session.circuits, position);
@@ -2835,7 +3017,8 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
         const { pending, reviewSkipped } = sessionNavigation(next);
         if (pending) move(pending.exercise, pending);
         if (reviewSkipped) onShowExercises();
-        AccessibilityInfo.announceForAccessibility(pending
+        if (!pending && !reviewSkipped) requestWorkoutFocus(value => value + 1);
+        announceWorkoutFeedback(pending
           ? `Série parcial registrada. A seguir, ${next.exercises.find((item) => item.position === pending.exercise)?.name}, série ${pending.number}.`
           : reviewSkipped ? 'Série parcial registrada. Revise os exercícios pulados.'
           : 'Série parcial registrada. Você pode finalizar o treino.');
@@ -2856,7 +3039,14 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     ? `A seguir · ${pendingExercise.name} · ${circuitFor(session.circuits, firstPending.exercise) ? 'volta' : 'série'} ${firstPending.number}${pendingStep
       ? ` · ${methodStage(firstPending, pendingStep.step)}` : ''} · ${formatSet(pendingValues)}`
     : skipped.length ? 'A seguir · revisar exercícios pulados' : 'A seguir · finalizar treino';
-  const actionContext = row ? `${exercise.name} · ${circuit ? 'volta' : 'série'} ${row.number}` : undefined;
+  const actionSet = row ?? firstPending;
+  const actionExercise = row ? exercise : pendingExercise;
+  const actionCircuit = row ? circuit : actionSet && circuitFor(session.circuits, actionSet.exercise);
+  const actionStep = row ? rowStep : pendingStep?.step;
+  const seriesContext = actionSet && (actionCircuit
+    ? `Volta ${actionSet.number} · Estação ${actionSet.exercise - actionCircuit.position + 1}`
+    : `Série ${actionSet.number}`) + (actionStep ? ` · ${methodStage(actionSet, actionStep)}` : '');
+  const actionContext = actionExercise && seriesContext ? `${actionExercise.name}, ${seriesContext}` : undefined;
   const timerVisible = rest;
   const actionLabel = row ? registrationLabel(row, rowStep ?? 0) : 'Ir para série pendente';
 
@@ -2927,6 +3117,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
               for (const set of rows) delete remaining[set.id];
               return remaining;
             }
+            requestWorkoutFocus(value => value + 1);
             setDrafts(clearRows);
             setUnsaved(clearRows);
             setApplied(undefined);
@@ -2951,7 +3142,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
         </View>
         {!showExercises && <Button label="Exercícios" icon={List} compact iconOnly={width / fontScale < 390}
           disabled={busy} onPress={() => { Keyboard.dismiss(); onShowExercises(); }} />}
-        <Button compact iconOnly icon={Ellipsis} label="Opções do treino" disabled={busy}
+        <Button ref={workoutMenu} compact iconOnly icon={Ellipsis} label="Opções do treino" disabled={busy}
           onPress={() => {
             Keyboard.dismiss();
             const registered = skipped.length > 0 || session.sets.some(set => set.completedAt !== null);
@@ -2968,13 +3159,15 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
         <View style={styles.progress}>
           <View style={styles.referenceRow}>
             <Copy style={styles.flex}>{count} de {session.sets.length} séries concluídas{partialCount > 0 ? ` · ${partialCount} ${partialCount === 1 ? 'parcial' : 'parciais'}` : ''}</Copy>
-            {showExercises && firstPending && <Button label="Finalizar treino" compact disabled={busy} onPress={onFinish} />}
+            {firstPending && (showExercises || count > 0 || partialCount > 0 ||
+              session.sets.some(set => set.completedAt !== null)) &&
+              <Button variant="outline" label="Finalizar treino" compact disabled={busy} onPress={onFinish} />}
           </View>
           {skipped.length > 0 && <Copy style={styles.blue}>{skippedLabel(skipped.length)}</Copy>}
           <Progress done={count} total={session.sets.length} />
         </View>
         {showExercises ? <>
-          <Heading style={styles.sectionTitle}>Exercícios</Heading>
+          <Heading ref={exerciseListHeading} style={styles.sectionTitle}>Exercícios</Heading>
           <Copy>{session.name} · {session.objective || 'Sem objetivo'}</Copy>
           <Copy>Toque em um exercício para ir direto às séries dele.</Copy>
           {[...skipped, ...session.exercises.filter(item => !item.skipped)].map((item) => {
@@ -3002,7 +3195,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
               </Touch>
             );
           })}
-          <Button icon={Plus} label="Adicionar exercício" disabled={busy} onPress={() => setAdding(true)} />
+          <Button ref={addButton} icon={Plus} label="Adicionar exercício" disabled={busy} onPress={() => setAdding(true)} />
           <View style={styles.tableTitle}>
             <Copy style={styles.flex}>Vibrar ao registrar série ou etapa</Copy>
             <Switch value={vibrateOnSave} disabled={busy} accessibilityLabel="Vibrar ao registrar série ou etapa"
@@ -3021,10 +3214,10 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
             <Copy style={[styles.flex, styles.blue, fontScale > 1.3 && styles.fullRow]}>{circuit
               ? `Volta ${round} de ${circuit.rounds} · Estação ${selected - circuit.position + 1} de ${circuit.size}`
               : `Exercício ${index + 1} de ${session.exercises.length}`}</Copy>
-          {exercise.libraryId !== null && <Button compact iconOnly icon={ChartColumn}
+          {exercise.libraryId !== null && <Button ref={consultButton} compact iconOnly icon={ChartColumn}
             label={'Consultar histórico de ' + exercise.name} disabled={busy}
             onPress={() => { Keyboard.dismiss(); setConsulting(true); }} />}
-          <Button compact iconOnly icon={Ellipsis}
+          <Button ref={exerciseMenu} compact iconOnly icon={Ellipsis}
             label={'Opções de ' + exercise.name} disabled={busy}
             onPress={() => { Keyboard.dismiss(); setOptions(true); }} />
           {options && <LibrarySheet title={exercise.name} close={() => setOptions(false)}>
@@ -3042,17 +3235,18 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
               }} />}
             {canRemoveExtra(session, exercise) && <SheetItem label="Remover exercício" icon={Minus} destructive
               onPress={() => {
-                setOptions(false);
                 Alert.alert('Remover ' + exercise.name + '?', exercise.note ? 'As séries pendentes e a observação serão excluídas.' : 'As séries pendentes deste exercício serão excluídas.', [
                   { text: 'Cancelar', style: 'cancel' },
-                  { text: 'Remover', style: 'destructive', onPress: () =>
+                  { text: 'Remover', style: 'destructive', onPress: () => {
+                    setOptions(false);
                     perform(() => removeExtra(session.id, exercise.id), next => {
                       setRemoved(undefined);
                       setApplied(undefined);
                       move(nextSessionSet(next)?.exercise ?? next.exercises.at(-1)!.position);
                       update(next);
                       onShowExercises();
-                    }) },
+                    });
+                  } },
                 ]);
               }} />}
           </LibrarySheet>}
@@ -3064,7 +3258,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
           </View>}
         </View>
         <View style={styles.preview}>
-          <Heading style={fontScale > 1.3 ? styles.sectionTitle : styles.exerciseTitle}>{exercise.name}</Heading>
+          <Heading ref={exerciseHeading} style={fontScale > 1.3 ? styles.sectionTitle : styles.exerciseTitle}>{exercise.name}</Heading>
           {exercise.originalName && exercise.originalLibraryId !== exercise.libraryId && <Copy>No lugar de {exercise.originalName}</Copy>}
           {circuit && <Copy>Circuito {session.circuits.indexOf(circuit) + 1}</Copy>}
           {(!exercise.originalName || exercise.originalLibraryId === exercise.libraryId) && !!exercise.detail && <Copy>{exercise.detail}</Copy>}
@@ -3092,7 +3286,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
               <Copy>{circuit ? `${circuit.rest} s entre voltas` : `${exercise.rest} s`}</Copy>
             </View>
           </View>
-          {exercise.id.startsWith('extra-') && <Button compact label="Editar descanso" disabled={busy}
+          {exercise.id.startsWith('extra-') && <Button ref={editRestButton} compact label="Editar descanso" disabled={busy}
             onPress={() => { Keyboard.dismiss(); setEditingRest(true); }} />}
           {methodSet && methodSet.id !== row?.id && <Copy style={styles.blue}>{methodDescription(methodSet)}</Copy>}
           {displayRows.map((set) => {
@@ -3122,6 +3316,8 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                         update(result.session);
                         setUndo(undefined);
                         setRemoved({ restore: result.restore, number: result.number });
+                        focusUndo.current = true;
+                        requestWorkoutFocus(value => value + 1);
                         if (sessionNavigation(result.session).reviewSkipped) onShowExercises();
                         if (active) {
                           setRowId(undefined);
@@ -3162,8 +3358,8 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                   {canReview && <Copy style={done ? styles.success : styles.blue}>
                     {partial ? 'Parcial' : 'Concluída'} · {formatSet(set)}
                   </Copy>}
-                  {active && !step && <Copy>{set.targetReps === null ? 'Avulsa' :
-                    `${plannedChange ? 'Agora · meta' : 'Meta'} ${formatSet({ grams: set.targetGrams, reps: set.targetReps })}`}</Copy>}
+                  {active && !step && <Copy>{set.targetReps === null ? 'Série avulsa · sem meta na ficha' :
+                    `Meta da série · ${formatSet({ grams: set.targetGrams, reps: set.targetReps })}${set.targetGrams === null ? ' · sem carga planejada' : ''}`}</Copy>}
                   {active && plannedChange && <Copy style={styles.blue}>
                     Próxima · série {plannedChange.number} · {formatSet(plannedChange)}
                   </Copy>}
@@ -3181,6 +3377,12 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                   : <Copy style={styles.strong}>{previousStep?.grams == null ? 'Sem carga anterior' : `${formatKg(previousStep.grams)} kg`}
                     {' → '}{input.kg ? `${input.kg} kg` : 'carga em branco'}</Copy>)}
                 {set.tempo && <CadenceGuide tempo={set.tempo} enabled={showFields} />}
+                {showFields && previousSet && !step && <View style={styles.referenceRow}>
+                  <Copy style={styles.flex}>Último registro · {formatSet(previousSet)}{previousSet.grams === null ? ' · carga em branco' : ''}</Copy>
+                  <Button variant="outline" compact label="Usar" accessibilityLabel="Usar carga e repetições do último registro" disabled={busy}
+                    onPress={() => editValues(set, { kg: formatKg(previousSet.grams), reps: String(previousSet.reps) })} />
+                </View>}
+                {showFields && <Copy style={styles.strong}>Valores a registrar</Copy>}
                 {showFields && <View key={step?.step ?? 0} style={styles.fields}>
                   <WorkoutValueField field="kg" value={input.kg} inputRef={kgInput} busy={busy}
                     label={`Carga em quilogramas, ${label}${hasSteps ? `, ${methodStage(set, step?.step ?? 0)}` : ''}`}
@@ -3221,11 +3423,6 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                   {active && (!shortPause || waiting) && <Button compact label="Encerrar esta série"
                     disabled={busy} onPress={() => stopSeries(set)} />}
                 </>}
-                {showFields && previousSet && !step && <View style={styles.referenceRow}>
-                  <Copy style={styles.flex}>Último registro · {formatSet(previousSet)}</Copy>
-                  <Button variant="outline" compact label="Usar" accessibilityLabel="Usar carga e repetições do último registro" disabled={busy}
-                    onPress={() => editValues(set, { kg: formatKg(previousSet.grams), reps: String(previousSet.reps) })} />
-                </View>}
                 {canReview && <View style={styles.group}><Button compact label={partial ? 'Retomar série parcial' : set.restPauseSeconds ? 'Reabrir último bloco'
                   : hasSteps ? 'Reabrir última redução' : circuit ? 'Reabrir série da volta' : `Reabrir série ${set.number}`}
                   disabled={busy || shortPause} onPress={() => reopen(set)} />
@@ -3275,43 +3472,59 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
         </>}
       </ScrollView>
       {(!showExercises || !firstPending || removed || undoSet || timerVisible) && <View style={styles.footer}>
-        {removed && <View style={styles.referenceRow}>
-          <Copy style={styles.flex} accessibilityLiveRegion="polite">Série {removed.number} removida</Copy>
-          <Button compact label="Desfazer" disabled={busy} onPress={() => perform(removed.restore, next => {
-            update(next);
-            setRemoved(undefined);
-          })} />
-        </View>}
-        {!keyboardOpen && (undoSet || timerVisible || actionContext) && <ScrollView
-          style={{ flexGrow: 0, maxHeight: height * (compactWorkout ? 0.28 : 0.34) }}
+        {(removed || (!keyboardOpen && (undoSet || timerVisible))) && <ScrollView
+          style={{ flexGrow: 0, maxHeight: height * (keyboardOpen ? 0.10 : compactWorkout ? 0.28 : 0.34) }}
           contentContainerStyle={styles.footerInfo} keyboardShouldPersistTaps="handled">
-        {undoSet && undo && <View style={styles.referenceRow}>
-          <RegistrationFeedback key={undo.completedAt} message={
-            (undoSet.exercise !== selected
-              ? session.exercises.find(item => item.position === undoSet.exercise)?.name + ' · ' : '')
-            + (undoSet.drops.length ? methodStage(undoSet, undo.step) + ' ✓' : '✓ Série ' + undoSet.number + ' registrada')
-            + (recordNotice?.setId === undoSet.id ? ' · Novo recorde pessoal' : '')} />
-          <Button variant="ghost" compact label="Desfazer" accessibilityLabel="Desfazer último registro salvo"
-            disabled={busy} onPress={() => reopen(undoSet, undo)} />
-        </View>}
-        {timerVisible && <View>
-          <RestTimer key={rest.source} rest={rest} preview={nextDuringRest} busy={busy}
-            onAction={(action) => perform(() => changeRest(session.id, rest.source, action), update)} />
-        </View>}
-        {!showExercises && !shortPause && actionContext && !(compactWorkout && restRunning) &&
-          <Copy style={styles.strong}>{compactWorkout && row ? (circuit ? 'Volta ' : 'Série ') + row.number : actionContext}</Copy>}
+          {!keyboardOpen && timerVisible && <RestTimer key={rest.source} rest={rest} preview={nextDuringRest} busy={busy}
+            onAction={(action) => perform(() => changeRest(session.id, rest.source, action), next => {
+              const observed = observedRest.current;
+              const alreadyAnnounced = observed?.source === rest.source && observed.deadline === deadline && observed.announced;
+              if (!next.rest && !alreadyAnnounced && AppState.currentState === 'active') {
+                announceWorkoutFeedback(rest.short ? 'Pausa curta pulada. Próximo bloco disponível.'
+                  : action === 'skip' ? 'Descanso pulado.' : 'Descanso encerrado.');
+              }
+              update(next);
+            })} />}
+          {removed && <View style={styles.referenceRow}>
+            <Copy style={styles.flex} accessibilityLiveRegion="polite">Série {removed.number} removida</Copy>
+            <Button ref={undoButton} compact label="Desfazer" disabled={busy} onPress={() => perform(removed.restore, next => {
+              update(next);
+              setRemoved(undefined);
+              requestWorkoutFocus(value => value + 1);
+            })} />
+          </View>}
+          {!keyboardOpen && undoSet && undo && <View style={styles.referenceRow}>
+            <RegistrationFeedback key={undo.completedAt} message={
+              (undoSet.exercise !== selected
+                ? session.exercises.find(item => item.position === undoSet.exercise)?.name + ' · ' : '')
+              + (undoSet.drops.length ? methodStage(undoSet, undo.step) + ' ✓' : '✓ Série ' + undoSet.number + ' registrada')
+              + (recordNotice?.setId === undoSet.id ? ' · Novo recorde pessoal' : '')} />
+            <Button variant="ghost" compact label="Desfazer" accessibilityLabel="Desfazer último registro salvo"
+              disabled={busy} onPress={() => reopen(undoSet, undo)} />
+          </View>}
+        </ScrollView>}
+        {!showExercises && actionExercise && actionContext && <ScrollView key={actionExercise.id}
+          style={{ flexGrow: 0, maxHeight: height * (keyboardOpen ? 0.14 : 0.22) }}
+          keyboardShouldPersistTaps="handled"
+          accessibilityElementsHidden={!shortPause}
+          importantForAccessibility={shortPause ? 'auto' : 'no-hide-descendants'}>
+          <Copy ref={registrationContext} accessible={shortPause} accessibilityLabel={actionContext} style={styles.strong}>
+            {actionExercise.name}
+          </Copy>
+          <Copy accessible={false} importantForAccessibility="no">{seriesContext}</Copy>
         </ScrollView>}
         {(!firstPending || (!showExercises && !shortPause)) && <View style={styles.workoutActions}>
           {keyboardOpen && row && <Button compact iconOnly={compactWorkout} icon={compactWorkout ? (focusField === 'kg' ? ArrowRight : X) : undefined} label={focusField === 'kg' ? 'Reps →' : 'Fechar'}
             accessibilityLabel={focusField === 'kg' ? 'Ir para repetições' : 'Fechar teclado'}
             onPress={() => focusField === 'kg' ? repsInput.current?.focus() : Keyboard.dismiss()} />}
-          {!firstPending ? <Button primary icon={Check} label="Finalizar treino" style={styles.actionButton}
+          {!firstPending ? <Button ref={workoutAction} primary icon={Check} label="Finalizar treino" style={styles.actionButton}
             disabled={busy} onPress={onFinish} />
-            : !showExercises && !shortPause && (row ? <Button primary icon={Check} style={styles.actionButton}
+            : !showExercises && !shortPause && (row ? <Button ref={workoutAction} primary icon={Check} style={styles.actionButton}
               label={savingSet ? 'Salvando…' : actionLabel}
               accessibilityLabel={savingSet ? 'Salvando…' : `${actionLabel}, ${actionContext}`}
               disabled={busy} busy={savingSet} onPress={() => submit(row)} />
-              : <Button primary icon={ArrowRight} label={actionLabel} style={styles.actionButton}
+              : <Button ref={workoutAction} primary icon={ArrowRight} label={actionLabel} style={styles.actionButton}
+                accessibilityLabel={actionContext ? `${actionLabel}, ${actionContext}` : actionLabel}
                 disabled={busy} onPress={() => move(firstPending.exercise, firstPending)} />)}
         </View>}
       </View>}
@@ -3320,6 +3533,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
 }
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.canvas },
+  historyDetail: { backgroundColor: colors.canvas },
   app: { flex: 1, alignSelf: 'center', width: '100%', maxWidth: size.content },
   wide: { paddingHorizontal: space.sm },
   label: { ...type.label, color: colors.text },

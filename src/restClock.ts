@@ -3,6 +3,14 @@ export function restClockValue(deadline: number, seconds: boolean) {
   return seconds ? Math.ceil(remaining / 1000) : Number(remaining > 0);
 }
 
+export function spokenDuration(totalSeconds: number) {
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const minuteText = minutes ? `${minutes} ${minutes === 1 ? 'minuto' : 'minutos'}` : '';
+  const secondText = seconds || !minutes ? `${seconds} ${seconds === 1 ? 'segundo' : 'segundos'}` : '';
+  return [minuteText, secondText].filter(Boolean).join(' e ');
+}
+
 // Read the persisted deadline on every wake so suspension never adds time.
 export function watchRestDeadline(deadline: number, seconds: boolean, update: (value: number) => void) {
   let timer: ReturnType<typeof setTimeout> | undefined;
