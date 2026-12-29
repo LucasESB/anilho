@@ -174,6 +174,14 @@ S249–259,570–576, W60–70. Em M12 criar objetivo 2 B e mover a ficha 1 para
 
 Na migração, representar vínculo incerto sem atribuição arbitrária. Para bases já migradas avaliar proveniência antes de qualquer ajuste, sem reescrever história por comparação de nomes. Esforço médio, risco alto, depende de regra de produto para casos ambíguos. Testar mudança, renomeação, exclusão, ficha desvinculada e duas fichas no destino com sequência ligada.
 
+#### Acompanhamento da correção B04
+
+A migração 13 → 14 cria `session.objectiveId` como coluna anulável e deixa as sessões existentes com `NULL`. Até a v13, inclusive na importação do protótipo, a sessão guardava o texto do objetivo e a ficha de origem. As migrações anteriores criavam IDs para os objetivos das fichas, sem registrar a identidade do objetivo na abertura da sessão. Coincidência de nomes, vínculo atual e datas são insuficientes para comprovar essa identidade.
+
+A correção vale para upgrades da v13 e anteriores, incluindo sessões em andamento com descanso. A transação preserva o texto histórico, os dados de execução e a ativação da sequência para os objetivos existentes. Em instalações novas e ao iniciar um treino na v14 ou posterior, o ID gravado na abertura comprova o vínculo da sessão naquele momento. A consulta de sequência já exige esse ID e uma ficha ativa no mesmo objetivo, além de conclusão com esforço.
+
+Bancos v14 ou posteriores podem misturar IDs atribuídos pela migração publicada com IDs capturados na abertura do treino. O esquema não registra a origem por linha. Uma divergência pode decorrer de renomeação legítima e uma coincidência pode ocultar reutilização de nome. Sem evidência determinística, os IDs existentes são preservados. Uma atribuição antiga incorreta ainda pode afetar a sugestão nesses bancos. O esquema permanece na v21. [Resultados e validação nativa pendente](06_COBERTURA_E_QUALIDADE_DOS_TESTES.md#correção-b04)
+
 ### B05 · P2 · Risco potencial — Edição antiga pode atingir o substituto
 
 S1019–1034,1049–1082, A2436–2467. Capturar ID 1 de A, substituir por B e submeter saveSet com o ID antigo, 90 kg e 4 reps, complete=false. A leitura retornou 90000 g em B. Os IDs são preservados de propósito. A fila ordena submissões, mas a API não conhece o exercício esperado. Demonstração direta na API, sem reprodução do callback tardio na interface. Pode contaminar cargas e, se concluída, a evolução. Diferente da mera releitura de A04.

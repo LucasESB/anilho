@@ -120,6 +120,80 @@ const single = (libraryId, method={}, count=1) => ({ kind:'exercise', exercise:{
   sets:Array.from({length:count},()=>input()), rest:'60', drops:[], ...method,
 }});
 const plan = (name, blocks=[single(1),single(2)]) => ({name,objective:'Base',blocks});
+
+for (const version of [12, 20]) {
+  test(`F01 v${version} preserva histórico paginado, rascunho e prazo de descanso em arquivo`, async t => {
+    const f = file(t);
+    await assert.rejects(f.open({stopAt:version}).loadWorkout(), /fixture ready/);
+    const draft = {name:'  Rascunho F01  ', objective:'', blocks:[single(1, {guidance:undefined, sets:[input('1,','')]})]};
+    const deadline = Date.now() + 90000;
+    f.db.exec(`
+      INSERT INTO exercise_library(id,name,nameKey,origin) VALUES(1,'E1','e1','local');
+      INSERT INTO plan(id,name,division,objective) VALUES(40,'F01 Livre','','');
+      INSERT INTO plan_exercise(planId,position,id,name,detail,rest,libraryId)
+        VALUES(40,0,'livre','E1','',90,1);
+      INSERT INTO plan_set(planId,exercise,number,grams,reps)
+        VALUES(40,0,1,0,8),(40,0,2,NULL,8);
+      WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<120)
+      INSERT INTO session(id,planId,name,division,objective,startedAt,endedAt)
+        SELECT id,40,'F01 Livre','','',id*1000,id*1000+500 FROM ids;
+      INSERT INTO session(id,planId,name,division,objective,startedAt)
+        VALUES(121,40,'F01 Livre','','',${Date.now()});
+      INSERT INTO session_exercise(sessionId,position,id,name,detail,rest,libraryId)
+        SELECT id,0,'livre','E1','',90,1 FROM session;
+      INSERT INTO session_set(sessionId,exercise,number,targetGrams,targetReps,grams,reps,completedAt)
+        SELECT id,0,1,0,8,0,8,COALESCE(endedAt,startedAt) FROM session ORDER BY id;
+      INSERT INTO session_set(sessionId,exercise,number,targetReps,reps) VALUES(121,0,2,8,8);
+      INSERT INTO rest(sessionId,source,endsAt) VALUES(121,121,${deadline});
+    `);
+    f.db.prepare('INSERT INTO plan_draft(scope,content) VALUES (?,?)').run('plan:40', JSON.stringify({draft}));
+    if (version === 20) f.db.exec(`
+      INSERT INTO plan(id,name,division,objective,archivedAt) VALUES(41,'Arquivo F01','','',150);
+      UPDATE plan_exercise SET guidance='Guia F01' WHERE planId=40;
+      UPDATE session_exercise SET guidance='Guia F01', note='Nota F01' WHERE sessionId=121;
+    `);
+    const snapshot = () => [
+      'SELECT id,name,objectiveId FROM plan ORDER BY id',
+      'SELECT * FROM plan_set ORDER BY number',
+      'SELECT id,planId,startedAt,endedAt FROM session ORDER BY id',
+      'SELECT sessionId,position,id,libraryId FROM session_exercise ORDER BY sessionId,position',
+      'SELECT id,sessionId,exercise,number,targetGrams,grams,reps,completedAt FROM session_set ORDER BY id',
+      'SELECT * FROM rest',
+      'SELECT scope,hex(content) FROM plan_draft',
+    ].map(f.rows);
+    f.check(version);
+    const before = snapshot();
+    if (version === 20) {
+      await assert.rejects(f.open({beforeCommit() { throw Error('F01 rollback'); }}).loadWorkoutStart(), /F01 rollback/);
+      f.check(version);
+      assert.deepEqual(snapshot(), before);
+      assert.deepEqual(f.rows("SELECT name FROM sqlite_master WHERE name='plan_baseline' OR name GLOB 'invalidate_*'"), []);
+    }
+    const expectedDraft = JSON.parse(JSON.stringify(draft));
+    for (let opening = 0; opening < 2; opening++) {
+      const api = f.open();
+      const state = await api.loadWorkout();
+      f.check();
+      assert.deepEqual(snapshot(), before);
+      assert.equal(state.session.id, 121);
+      assert.equal(state.session.rest.source, 121);
+      assert.equal(state.session.rest.endsAt, deadline);
+      assert.equal(state.session.exercises[0].guidance, version === 20 ? 'Guia F01' : null);
+      assert.equal(state.session.exercises[0].note, version === 20 ? 'Nota F01' : null);
+      assert.deepEqual(await api.loadPlanDraft('plan:40'), expectedDraft);
+      const historyIds = (await api.listHistoryIndex()).map(entry => entry.id);
+      assert.deepEqual(historyIds, Array.from({length:120}, (_, i) => 120-i));
+      for (let offset = 0; offset < historyIds.length; offset += 30) {
+        const page = historyIds.slice(offset, offset + 30);
+        assert.deepEqual((await api.loadHistoryPage(page)).map(entry => entry.id), page);
+      }
+      assert.equal((await api.loadHistoryEntry(1)).sets[0].grams, 0);
+      assert.deepEqual(f.rows('SELECT sessionId FROM plan_baseline'), []);
+      if (version === 20) assert.equal((await api.loadArchivedPlans()).plans[0].id, 41);
+    }
+  });
+}
+
 async function setup(t, options) {
   const f = file(t);
   const api = f.open(options);
@@ -1488,38 +1562,87 @@ test('F03 sequências independentes preservam o objetivo capturado após mover u
   f.check();
 });
 
-for (const moved of [false, true]) {
-  test('F03 migra v13 com ' + (moved ? 'divergência histórica de objetivo registrada em B04' : 'objetivo histórico coincidente'), async t => {
+for (const version of [13, 14]) {
+  test(`F03 B04 v${version} preserva histórico e descanso sem inferir vínculos legados`, async t => {
     const f = file(t);
-    await assert.rejects(f.open({ stopAt: 13 }).loadWorkout(), /fixture ready/);
+    await assert.rejects(f.open({ stopAt: version }).loadWorkout(), /fixture ready/);
     f.db.exec(`
-      INSERT INTO objective (id, name, nameKey) VALUES (1,'Base','base'), (2,'Outro','outro');
-      INSERT INTO plan (id, name, division, objective, objectiveId, objectivePosition)
-        VALUES (1,'A','','',${moved ? 2 : 1},1), (2,'B','','',1,2), (3,'C','','',2,2),
-          (4,'Livre','','',NULL,NULL);
+      -- Casos de transferência, renomeação, exclusão, desvínculo e reutilização de nome.
+      INSERT INTO objective (id, name, nameKey) VALUES
+        (1,'Base','base'), (2,'Outro','outro'), (3,'Renomeado','renomeado'),
+        (4,'Reutilizado','reutilizado'), (5,'Coincidente','coincidente');
+      INSERT INTO plan (id, name, division, objective, objectiveId, objectivePosition) VALUES
+        (1,'A','','',2,1), (2,'B','','',1,1), (3,'C','','',2,2), (4,'Livre','','',NULL,NULL),
+        (5,'E','','',3,1), (6,'F','','',4,1), (7,'G','','',5,1), (8,'H','','',3,2);
       INSERT INTO exercise_library (id,name,nameKey,origin) VALUES (9001,'Legado','legado','local');
       INSERT INTO plan_exercise (planId,position,id,name,detail,rest,libraryId)
         SELECT id,0,'legado-' || id,'Legado','',60,9001 FROM plan;
       INSERT INTO plan_set (planId,exercise,number,grams,reps) SELECT id,0,1,0,8 FROM plan;
-      INSERT INTO session (id,planId,name,division,objective,startedAt,endedAt)
-        VALUES (11,1,'A','','Base',1,20), (12,4,'Livre','','',2,30);
+      INSERT INTO session (id,planId,name,division,objective,startedAt,endedAt) VALUES
+        (11,1,'A','','Base',1,20), (12,4,'Livre','','Desvinculado',2,30),
+        (13,5,'E','','Antes',3,40), (14,8,'H','','Excluído',4,50),
+        (15,6,'F','','Reutilizado',5,60), (16,7,'G','','Coincidente',6,70),
+        (17,1,'A','','Base',7,NULL), (18,4,'Livre','','',8,80);
       INSERT INTO session_exercise (sessionId,position,id,name,detail,rest,libraryId)
         SELECT id,0,'sessao-' || id,'Legado','',60,9001 FROM session;
-      INSERT INTO session_set (sessionId,exercise,number,grams,reps,completedAt)
-        VALUES (11,0,1,42000,9,15), (12,0,1,0,8,25);
+      INSERT INTO session_set (id,sessionId,exercise,number,targetReps,grams,reps,completedAt)
+        SELECT id+100,id,0,1,8,42000,9,startedAt+10 FROM session;
+      INSERT INTO session_set (id,sessionId,exercise,number,targetReps,grams,reps)
+        VALUES (200,17,0,2,8,42000,9);
+      INSERT INTO rest VALUES (17,117,${Date.now() + 60000},NULL);
     `);
+    if (version === 14) {
+      // Reproduz o estado que a migração publicada deixava em disco.
+      f.db.exec(`
+        UPDATE objective SET autoSequence = 1;
+        UPDATE session SET objectiveId = (SELECT objectiveId FROM plan WHERE id = session.planId);
+      `);
+    }
+    const snapshot = () => [
+      'SELECT id, planId, name, division, objective, startedAt, endedAt FROM session ORDER BY id',
+      'SELECT id, sessionId, exercise, number, targetReps, grams, reps, completedAt FROM session_set ORDER BY id',
+      'SELECT sessionId, position, id, libraryId FROM session_exercise ORDER BY 1,2',
+      'SELECT * FROM rest',
+    ].map(f.rows);
+    const before = snapshot();
+    assert.deepEqual(before.map(rows => rows.length), [8, 9, 8, 1]);
+    f.check(version);
+    if (version === 13) {
+      await assert.rejects(f.open({ beforeCommit() { throw Error('B04 falha antes do commit'); } }).loadWorkout(),
+        /B04 falha antes do commit/);
+      f.check(13);
+      assert.equal(f.rows('PRAGMA table_info(session)').some(column => column.name === 'objectiveId'), false);
+      assert.deepEqual(snapshot(), before);
+    }
+
     await f.open().loadWorkout();
     const reopened = f.open();
     const state = await reopened.loadWorkout();
-    assert.deepEqual(state.objectives.map(item => [item.id, item.autoSequence]), [[1, 1], [2, 1]]);
+    assert.deepEqual(state.objectives.map(item => [item.id, item.autoSequence]),
+      [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1]]);
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(f.rows('SELECT id, objectiveId FROM session ORDER BY id').map(row => [row.id, row.objectiveId]),
+      [2, null, 3, 3, 4, 5, 2, null].map((id, index) => [11 + index, version === 14 ? id : null]));
+    assert.deepEqual(await sequenceState(reopened, 1), [null, 2]);
+    assert.deepEqual(await sequenceState(reopened, 2), version === 14 ? [1, 3] : [null, 1]);
+    assert.deepEqual(await sequenceState(reopened, 3), version === 14 ? [8, 5] : [null, 5]);
+    assert.deepEqual(state.session.rest, { source: 117, endsAt: Date.now() + 60000, short: false });
+    assert.equal(state.session.id, 17);
+    assert.equal(state.session.objective, 'Base');
     assert.equal((await reopened.loadHistoryEntry(11)).sets[0].grams, 42000);
-    assert.deepEqual(f.rows('SELECT id, planId, objective FROM session ORDER BY id').map(
-      row => [row.id, row.planId, row.objective]), [[11, 1, 'Base'], [12, 4, '']]);
-    // B04 caracteriza o defeito conhecido. A política para vínculos históricos incertos segue em aberto.
-    assert.deepEqual(f.rows('SELECT id, objectiveId FROM session ORDER BY id').map(
-      row => [row.id, row.objectiveId]), [[11, moved ? 2 : 1], [12, null]]);
-    assert.deepEqual(await sequenceState(reopened, 1), moved ? [null, 2] : [1, 2]);
-    assert.deepEqual(await sequenceState(reopened, 2), moved ? [1, 3] : [null, 3]);
+    const historyIds = [11, 12, 13, 14, 15, 16, 18];
+    assert.deepEqual((await reopened.loadHistoryPage(historyIds)).map(row => row.id), historyIds.toReversed());
+    assert.equal((await reopened.finishWorkout(17, 'partial')).registered, 1);
+    assert.equal((await reopened.loadHistoryEntry(17)).objective, 'Base');
+    assert.deepEqual(await sequenceState(reopened, 2), version === 14 ? [1, 3] : [null, 1]);
+
+    t.mock.timers.tick(1000);
+    const modern = await recordWorkout(reopened, 1);
+    const final = f.open();
+    assert.equal((await final.loadHistoryEntry(modern.id)).objective, 'Outro');
+    assert.equal(f.rows(`SELECT objectiveId FROM session WHERE id = ${modern.id}`)[0].objectiveId, 2);
+    assert.deepEqual(await sequenceState(final, 2), [1, 3]);
+    assert.deepEqual(await sequenceState(final, 1), [null, 2]);
     f.check();
   });
 }

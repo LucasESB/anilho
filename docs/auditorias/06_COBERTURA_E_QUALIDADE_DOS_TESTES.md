@@ -278,3 +278,25 @@ Os primeiros ensaios expuseram erros de preparação e expectativa do teste. A f
 - O [B04](02_BANCO_DE_DADOS.md#b04--p1--confirmado--sequência-retroativa-atribuída-ao-objetivo-errado) continua reproduzível. Na fixture v13, uma sessão com texto histórico “Base” recebe na migração o ID do objetivo atual “Outro”. A próxima sugestão de “Outro” passa da ficha 1 para a 3. O teste caracteriza o defeito conhecido. A política para vínculos legados incertos continua sem decisão. Tratar B04 separadamente, com decisão de produto sobre vínculo desconhecido, casos de objetivo removido e renomeado, e avaliação de proveniência para bancos já migrados.
 - A evidência vem de SQLite de desktop com dados sintéticos. Atualização em APK, modo avião, encerramento do processo e a ponte nativa do Expo ficam fora desta execução.
 - **F03 apto para encerramento na camada automatizada.** A suíte detecta a regressão de nomes e cobre os contratos atuais de arquivo, restauração e sequência. O B04 permanece aberto como risco de migração legado.
+
+## Acompanhamento F01 · Persistência nativa de atualização e retomada
+
+**P1 · Aberto para homologação nativa.** O [relatório F01](06_01_F01_PERSISTENCIA_NATIVA.md) registra o APK local 0.1.1 (código 2), candidato a origem v12, e o roteiro de atualização para v21, instalação limpa e recuperação offline em alvos isolados. A distribuição do APK e a compatibilidade com um destino ainda precisam ser confirmadas.
+
+Dois testes em arquivo cobrem v12 e v20 com histórico paginado, rascunho válido e prazo de descanso em duas aberturas após a migração. O caso v20 também verifica rollback do DDL. Tipos, exportação Android/iOS e 130 testes passaram. O B04 permanece aberto para vínculos de objetivo retroativos. Faltam os resultados de upgrade, primeira abertura e interrupção de processo em build instalado.
+
+## Correção B04
+
+A caracterização F03 agora exige `objectiveId` nulo ao migrar sessões da v13 e preserva a atribuição já gravada na fixture que simula a v14 publicada. O teste da v13 falhou antes da correção ao encontrar IDs copiados da ficha atual. Após remover o preenchimento retroativo, passou com os mesmos dados sintéticos.
+
+As fixtures cobrem transferência, renomeação, exclusão, desvínculo, reutilização e coincidência de nomes. Conferem IDs, contagens, histórico, sequência independente com duas fichas no destino, retomada de sessão ativa com prazo de descanso, finalização posterior e captura do vínculo em sessão moderna. Também verificam rollback do DDL, reaberturas, `PRAGMA integrity_check` e `PRAGMA foreign_key_check`. A suíte mantém a cobertura de arquivamento, restauração, duplicação e sessões sem execução.
+
+| Verificação | Resultado |
+| --- | --- |
+| `node --test --test-name-pattern=B04 tests/skip.cjs tests/regression.cjs` | 2 casos B04 passaram. |
+| `node --test --test-name-pattern=F03 tests/skip.cjs tests/regression.cjs` | 20 casos F03 passaram. |
+| `node --test tests/skip.cjs tests/regression.cjs` | 130 testes passaram. |
+| `npm run typecheck` | Passou. |
+| `npx expo export --platform all --output-dir .expo-export` | Bundles Android e iOS gerados. |
+
+O risco residual está nos bancos que já receberam IDs retroativos pela versão publicada. Esses IDs podem continuar influenciando a sequência, pois o banco não permite distingui-los com segurança dos vínculos legítimos. A homologação nativa do F01 segue pendente para instalação limpa e upgrade com dados sintéticos em modo avião, incluindo sessão ativa com descanso, encerramento do processo, reabertura e conferência da sugestão por objetivo. [Decisão e diagnóstico B04](02_BANCO_DE_DADOS.md#b04--p1--confirmado--sequência-retroativa-atribuída-ao-objetivo-errado) · [Roteiro nativo F01](06_01_F01_PERSISTENCIA_NATIVA.md)

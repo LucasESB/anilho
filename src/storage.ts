@@ -271,8 +271,8 @@ async function open() {
         ALTER TABLE objective ADD COLUMN autoSequence INTEGER NOT NULL DEFAULT 0 CHECK(autoSequence IN (0, 1));
         -- Preserve the rotation already used by existing objectives.
         UPDATE objective SET autoSequence = 1;
+        -- Legacy sessions only captured the objective name, so its identity stays unknown.
         ALTER TABLE session ADD COLUMN objectiveId INTEGER;
-        UPDATE session SET objectiveId = (SELECT objectiveId FROM plan WHERE id = session.planId);
         CREATE INDEX session_sequence ON session(objectiveId, endedAt DESC, id DESC);
         PRAGMA user_version = 14;
       `));
