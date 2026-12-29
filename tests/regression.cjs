@@ -1214,3 +1214,312 @@ test('RE02 fluxo de foco no treino distingue registro, pausa, teclado, painel e 
   render({ showExercises: true });
   assert.equal(focus(), 'exercicios');
 });
+const activePlans = async api => (await api.loadWorkoutStart()).plans;
+const archivedPlans = async api => (await api.loadArchivedPlans()).plans;
+const planPositions = f => f.rows('SELECT id, objectiveId, objectivePosition FROM plan ORDER BY id')
+  .map(row => [row.id, row.objectiveId, row.objectivePosition]);
+
+async function recordWorkout(api, planId) {
+  const session = await api.startWorkout(planId);
+  await api.saveSet(session.id, session.sets[0].id, input('42', '9'), true);
+  const report = await api.finishWorkout(session.id, 'partial');
+  return { id: session.id, report };
+}
+
+function archiveFixture(name = 'A') {
+  const station = { libraryId: 2, name: 'E2', guidance: 'Controle', ...input('0', '7') };
+  return plan(name, [
+    single(1, {}, 2),
+    single(1, { drops: [input('3', '5')] }),
+    single(2, { restPause: { seconds: '30', blocks: '2' } }),
+    single(3, { tempo: { descent: '4', bottomPause: '1', ascent: '3', topPause: '0' } }),
+    { kind: 'circuit', rounds: '3', rest: '40', exercises: [station, station] },
+  ]);
+}
+
+test('F03 arquiva, reabre, restaura e rearquiva com posição reservada, prescrição e histórico intactos', async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(undefined, archiveFixture('B'));
+  await api.savePlan(undefined, plan('C'));
+  const [, original] = await activePlans(api);
+  const prior = await api.startWorkout(1);
+  await api.saveSet(prior.id, prior.sets[0].id, input('30', '8'), true);
+  await api.finishWorkout(prior.id, 'partial');
+  const { id, report } = await recordWorkout(api, 2);
+  assert.deepEqual(report.records.map(record => [record.libraryId, record.grams]), [[1, 42000]]);
+  const history = await api.loadHistoryEntry(id);
+  const statistics = await api.loadStatistics();
+  const exerciseHistory = await api.listExerciseHistory(1);
+
+  await api.archivePlan(2);
+  const reopened = f.open();
+  assert.deepEqual((await activePlans(reopened)).map(item => item.id), [1, 3]);
+  assert.deepEqual(await archivedPlans(reopened), [{ ...original, archivedAt: 1700000000000 }]);
+  await assert.rejects(reopened.startWorkout(2), reopened.WorkoutRuleError);
+  await reopened.movePlanInObjective(1, 3, -1);
+  await reopened.savePlan(undefined, plan('D'));
+  assert.deepEqual(planPositions(f), [[1, 1, 3], [2, 1, 2], [3, 1, 1], [4, 1, 4]]);
+
+  async function checkHistory(connection) {
+    assert.deepEqual((await connection.listHistory()).map(entry => entry.id), [id, prior.id]);
+    assert.deepEqual(await connection.loadHistoryEntry(id), history);
+    assert.deepEqual(await connection.loadStatistics(), statistics);
+    assert.deepEqual(await connection.listExerciseHistory(1), exerciseHistory);
+  }
+
+  await checkHistory(reopened);
+  await reopened.restorePlan(2);
+  const restored = f.open();
+  const active = await activePlans(restored);
+  assert.deepEqual(active.map(item => item.id), [3, 2, 1, 4]);
+  assert.deepEqual(active[1], original);
+  assert.deepEqual(await archivedPlans(restored), []);
+  assert.deepEqual(planPositions(f), [[1, 1, 3], [2, 1, 2], [3, 1, 1], [4, 1, 4]]);
+  await checkHistory(restored);
+
+  t.mock.timers.tick(1000);
+  await restored.archivePlan(2);
+  assert.deepEqual(await archivedPlans(restored), [{ ...original, archivedAt: 1700000001000 }]);
+  await checkHistory(restored);
+  f.check();
+});
+
+test('F03 sessão em andamento bloqueia arquivamento e permanece retomável', async t => {
+  const { api, f } = await setup(t);
+  const [original] = await activePlans(api);
+  const session = await api.startWorkout(1);
+  await assert.rejects(api.archivePlan(1), /Ficha indisponível ou em treino/);
+  const reopened = f.open();
+  assert.deepEqual((await reopened.loadWorkoutStart()).session, session);
+  assert.deepEqual(await activePlans(reopened), [original]);
+  assert.deepEqual(await archivedPlans(reopened), []);
+  assert.deepEqual(planPositions(f), [[1, 1, 1]]);
+  f.check();
+});
+
+const longPlanName = 'Treino '.repeat(40) + 'final';
+for (const { label, original = 'A', occupied, objective = 'Base', expected } of [
+  { label: 'nome original disponível', occupied: [], expected: 'A' },
+  { label: 'nome original ocupado', occupied: ['A'], expected: 'A (restaurada)' },
+  { label: 'primeiro sufixo ocupado', occupied: ['A', 'A (restaurada)'], expected: 'A (restaurada 2)' },
+  { label: 'múltiplos sufixos ocupados', occupied: ['A', 'A (restaurada)', 'A (restaurada 2)', 'A (restaurada 3)'], expected: 'A (restaurada 4)' },
+  { label: 'maiúsculas e minúsculas', occupied: ['a', 'a (RESTAURADA)'], expected: 'A (restaurada 2)' },
+  { label: 'espaços externos e Unicode equivalente', original: '  Ágil  ', occupied: ['  A\u0301gil  '], expected: 'Ágil (restaurada)' },
+  { label: 'conflito sem objetivo', objective: '', occupied: ['A', 'A (restaurada)'], expected: 'A (restaurada 2)' },
+  { label: 'nome longo sem truncamento', original: longPlanName, occupied: [longPlanName], expected: longPlanName + ' (restaurada)' },
+]) test('F03 restaura com ' + label, async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(1, { ...plan(original), objective });
+  await api.archivePlan(1);
+  for (const name of occupied) await api.savePlan(undefined, { ...plan(name), objective });
+  await api.restorePlan(1);
+  const reopened = f.open();
+  assert.equal((await activePlans(reopened)).find(item => item.id === 1).name, expected);
+  assert.deepEqual(await archivedPlans(reopened), []);
+  f.check();
+});
+
+test('F03 homônimas em outro objetivo e no arquivo não ocupam o nome no destino', async t => {
+  const { api, f } = await setup(t);
+  await api.archivePlan(1);
+  await api.savePlan(undefined, { ...plan('A'), objective: 'Outro' });
+  await api.savePlan(undefined, plan('A'));
+  await api.archivePlan(3);
+  await api.restorePlan(1);
+  assert.deepEqual((await activePlans(api)).map(item => [item.id, item.name, item.objectiveId]), [
+    [1, 'A', 1], [2, 'A', 2],
+  ]);
+  assert.deepEqual((await archivedPlans(api)).map(item => [item.id, item.name]), [[3, 'A']]);
+  f.check();
+});
+
+test('F03 recupera ficha com objetivo indisponível e resolve colisão entre fichas sem objetivo', async t => {
+  const { api, f } = await setup(t);
+  const [original] = await activePlans(api);
+  await api.archivePlan(1);
+  await api.savePlan(undefined, { ...plan('A'), objective: '' });
+  // Simula referência órfã legada. O esquema atual impede excluir o objetivo vinculado.
+  f.db.exec('PRAGMA foreign_keys = OFF; DELETE FROM objective WHERE id = 1; PRAGMA foreign_keys = ON');
+  assert.equal(f.rows('PRAGMA foreign_key_check').length, 1);
+  await api.restorePlan(1);
+  const reopened = f.open();
+  assert.deepEqual((await activePlans(reopened)).find(item => item.id === 1), {
+    ...original, name: 'A (restaurada)', objective: '', objectiveId: null,
+  });
+  assert.deepEqual(planPositions(f), [[1, null, null], [2, null, null]]);
+  f.check();
+});
+
+test('F03 duplica arquivada como ficha ativa independente, sem transferir histórico', async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(1, archiveFixture());
+  const { id } = await recordWorkout(api, 1);
+  const history = await api.loadHistoryEntry(id);
+  await api.archivePlan(1);
+  const [original] = await archivedPlans(api);
+  await api.savePlan(undefined, plan('a (CÓPIA)'));
+  await api.savePlan(undefined, plan('A (cópia 2)'));
+  const { copy } = await api.duplicatePlan(1);
+  assert.equal(copy.id, 4);
+  assert.equal(copy.name, 'A (cópia 3)');
+  const reopened = f.open();
+  assert.deepEqual((await activePlans(reopened)).map(item => item.id), [2, 3, 4]);
+  assert.deepEqual(await archivedPlans(reopened), [original]);
+  assert.deepEqual(planPositions(f), [[1, 1, 1], [2, 1, 2], [3, 1, 3], [4, 1, 4]]);
+  assert.deepEqual((await activePlans(reopened)).find(item => item.id === 4), copy);
+  const prescription = ({ exercises, ...header }) => ({
+    ...header,
+    exercises: exercises.map(({ id, planId, sets, drops, ...entry }) => ({
+      ...entry,
+      sets: sets.map(({ planId, ...set }) => set),
+      drops: drops?.map(({ planId, ...step }) => step),
+    })),
+  });
+  assert.deepEqual(prescription(copy), prescription({ ...original, id: 4, name: 'A (cópia 3)', archivedAt: null }));
+  const originalIds = new Set(original.exercises.map(entry => entry.id));
+  assert.equal(new Set(copy.exercises.map(entry => entry.id)).size, original.exercises.length);
+  for (const entry of copy.exercises) {
+    assert.equal(originalIds.has(entry.id), false);
+    assert.equal(entry.planId, 4);
+    for (const set of [...entry.sets, ...(entry.drops ?? [])]) assert.equal(set.planId, 4);
+  }
+
+  await reopened.savePlan(4, plan('Cópia editada', [single(3, {}, 3)]));
+  assert.deepEqual(await archivedPlans(reopened), [original]);
+  assert.equal((await activePlans(reopened)).find(item => item.id === 4).exercises[0].sets.length, 3);
+  assert.deepEqual((await reopened.listHistory()).map(entry => entry.id), [id]);
+  assert.deepEqual(await reopened.loadHistoryEntry(id), history);
+  assert.deepEqual((await reopened.loadPlanActivity()).map(item => item.planId), [1]);
+  f.check();
+});
+
+for (const operation of ['archivePlan', 'restorePlan', 'duplicatePlan']) {
+  test('F03 rollback de ' + operation + ' preserva fichas, vínculos e histórico após reabertura', async t => {
+    const { api, f } = await setup(t);
+    await api.savePlan(1, archiveFixture());
+    const { id } = await recordWorkout(api, 1);
+    if (operation !== 'archivePlan') {
+      await api.archivePlan(1);
+      await api.savePlan(undefined, plan('A'));
+    }
+    async function snapshot(connection) {
+      return {
+        active: await activePlans(connection), archived: await archivedPlans(connection),
+        positions: planPositions(f), history: await connection.loadHistoryEntry(id),
+        plans: ['plan', 'plan_exercise', 'plan_set', 'plan_drop', 'plan_circuit']
+          .map(table => f.rows('SELECT * FROM ' + table + ' ORDER BY 1,2,3')),
+      };
+    }
+    const before = await snapshot(api);
+    const failing = f.open({ beforeCommit() { throw Error('F03 falha antes do commit'); } });
+    await assert.rejects(failing[operation](1), /F03 falha antes do commit/);
+    const reopened = f.open();
+    assert.deepEqual(await snapshot(reopened), before);
+    f.check();
+  });
+}
+
+async function sequenceState(api, objectiveId) {
+  const { plans, objectives, activity } = await api.loadWorkout();
+  const objective = objectives.find(item => item.id === objectiveId);
+  const next = workout.suggestPlan(plans.filter(item => item.objectiveId === objectiveId), activity, objective);
+  return [objective.lastPlanId, next?.id];
+}
+
+test('F03 sequência ignora próximas e últimas fichas arquivadas e recupera a posição ao restaurar', async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(undefined, plan('B'));
+  await api.savePlan(undefined, plan('C'));
+  await api.setAutoSequence(1, true);
+  await recordWorkout(api, 1);
+  assert.deepEqual(await sequenceState(api, 1), [1, 2]);
+  await api.archivePlan(2);
+  assert.deepEqual(await sequenceState(api, 1), [1, 3]);
+
+  await api.savePlan(undefined, plan('B'));
+  await api.restorePlan(2);
+  assert.deepEqual(await sequenceState(api, 1), [1, 2]);
+  assert.equal((await activePlans(api)).find(item => item.id === 2).name, 'B (restaurada)');
+  t.mock.timers.tick(1000);
+  await recordWorkout(api, 3);
+  assert.deepEqual(await sequenceState(api, 1), [3, 4]);
+  await api.archivePlan(3);
+  assert.deepEqual(await sequenceState(api, 1), [1, 2]);
+  await api.archivePlan(1);
+  assert.deepEqual(await sequenceState(api, 1), [null, 2]);
+  await api.archivePlan(2);
+  await api.archivePlan(4);
+
+  const reopened = f.open();
+  assert.deepEqual(await sequenceState(reopened, 1), [null, undefined]);
+  assert.deepEqual(await activePlans(reopened), []);
+  assert.equal((await reopened.listHistory()).length, 2);
+  f.check();
+});
+
+test('F03 sequências independentes preservam o objetivo capturado após mover uma ficha e ignoram treino sem execução', async t => {
+  const { api, f } = await setup(t);
+  await api.savePlan(undefined, plan('B'));
+  const other = name => ({ ...plan(name), objective: 'Outro' });
+  await api.savePlan(undefined, other('C'));
+  await api.savePlan(undefined, other('D'));
+  await api.saveObjective(undefined, 'Vazio');
+  for (const id of [1, 2, 3]) await api.setAutoSequence(id, true);
+  await recordWorkout(api, 3);
+  t.mock.timers.tick(1000);
+  const { id } = await recordWorkout(api, 1);
+  const history = await api.loadHistoryEntry(id);
+  assert.deepEqual(await sequenceState(api, 1), [1, 2]);
+  assert.deepEqual(await sequenceState(api, 2), [3, 4]);
+  assert.deepEqual(await sequenceState(api, 3), [null, undefined]);
+
+  await api.assignPlan(1, 2);
+  assert.deepEqual(await sequenceState(api, 1), [null, 2]);
+  assert.deepEqual(await sequenceState(api, 2), [3, 4]);
+  t.mock.timers.tick(1000);
+  const skipped = await api.startWorkout(4);
+  await api.setExerciseSkipped(skipped.id, 0, true);
+  assert.equal((await api.finishWorkout(skipped.id, 'partial')).registered, 0);
+  const reopened = f.open();
+  assert.deepEqual(await sequenceState(reopened, 2), [3, 4]);
+  assert.deepEqual(await reopened.loadHistoryEntry(id), history);
+  assert.equal((await reopened.loadHistoryEntry(skipped.id)).exercises[0].skipped, 1);
+  assert.deepEqual(planPositions(f), [[1, 2, 3], [2, 1, 2], [3, 2, 1], [4, 2, 2]]);
+  f.check();
+});
+
+for (const moved of [false, true]) {
+  test('F03 migra v13 com ' + (moved ? 'divergência histórica de objetivo registrada em B04' : 'objetivo histórico coincidente'), async t => {
+    const f = file(t);
+    await assert.rejects(f.open({ stopAt: 13 }).loadWorkout(), /fixture ready/);
+    f.db.exec(`
+      INSERT INTO objective (id, name, nameKey) VALUES (1,'Base','base'), (2,'Outro','outro');
+      INSERT INTO plan (id, name, division, objective, objectiveId, objectivePosition)
+        VALUES (1,'A','','',${moved ? 2 : 1},1), (2,'B','','',1,2), (3,'C','','',2,2),
+          (4,'Livre','','',NULL,NULL);
+      INSERT INTO exercise_library (id,name,nameKey,origin) VALUES (9001,'Legado','legado','local');
+      INSERT INTO plan_exercise (planId,position,id,name,detail,rest,libraryId)
+        SELECT id,0,'legado-' || id,'Legado','',60,9001 FROM plan;
+      INSERT INTO plan_set (planId,exercise,number,grams,reps) SELECT id,0,1,0,8 FROM plan;
+      INSERT INTO session (id,planId,name,division,objective,startedAt,endedAt)
+        VALUES (11,1,'A','','Base',1,20), (12,4,'Livre','','',2,30);
+      INSERT INTO session_exercise (sessionId,position,id,name,detail,rest,libraryId)
+        SELECT id,0,'sessao-' || id,'Legado','',60,9001 FROM session;
+      INSERT INTO session_set (sessionId,exercise,number,grams,reps,completedAt)
+        VALUES (11,0,1,42000,9,15), (12,0,1,0,8,25);
+    `);
+    await f.open().loadWorkout();
+    const reopened = f.open();
+    const state = await reopened.loadWorkout();
+    assert.deepEqual(state.objectives.map(item => [item.id, item.autoSequence]), [[1, 1], [2, 1]]);
+    assert.equal((await reopened.loadHistoryEntry(11)).sets[0].grams, 42000);
+    assert.deepEqual(f.rows('SELECT id, planId, objective FROM session ORDER BY id').map(
+      row => [row.id, row.planId, row.objective]), [[11, 1, 'Base'], [12, 4, '']]);
+    // B04 caracteriza o defeito conhecido. A política para vínculos históricos incertos segue em aberto.
+    assert.deepEqual(f.rows('SELECT id, objectiveId FROM session ORDER BY id').map(
+      row => [row.id, row.objectiveId]), [[11, moved ? 2 : 1], [12, null]]);
+    assert.deepEqual(await sequenceState(reopened, 1), moved ? [null, 2] : [1, 2]);
+    assert.deepEqual(await sequenceState(reopened, 2), moved ? [1, 3] : [null, 3]);
+    f.check();
+  });
+}

@@ -238,3 +238,43 @@ Critérios mínimos proporcionais: suíte e tipagem verdes no ambiente fixado, e
 A auditoria mede execução no Windows com dados sintéticos. Os timings não extrapolam para aparelhos. O export é evidência de empacotamento. As versões documentadas das ferramentas de UI/E2E ainda exigem prova de resolução de peers ou de execução, conforme a ferramenta escolhida. Não houve ensaio de TalkBack/VoiceOver, de instalação e atualização nativas ou de morte do processo no meio de uma escrita. Os ensaios controlados avaliam casos pontuais, sem estimar uma taxa geral de detecção.
 
 **Aprovado com ressalvas para a camada automatizada de domínio e SQLite de desktop.** Os testes existentes devem permanecer como base da regressão. O aceite de atualização e retomada offline em build instalado, a proteção de restauração/nomes e o contrato de registro e recuperação na interface são as próximas prioridades.
+
+## Acompanhamento do F03 · Arquivamento, restauração e sequência
+
+### Diagnóstico antes da ampliação
+
+| Área | Proteção anterior | Lacuna |
+| --- | --- | --- |
+| Arquivar e restaurar | [Orientação](../../tests/skip.cjs#L289), [cadência inválida](../../tests/skip.cjs#L599), [recuperação de operações](../../tests/skip.cjs#L880) e [carga inicial](../../tests/regression.cjs#L600). | Faltavam asserções conjuntas para listagens ativa e arquivada, ID, posição reservada, objetivo e conteúdo após reabrir. O bloqueio com treino em andamento não tinha caso dedicado com ficha válida e conferência do estado persistido. |
+| Duplicar e resolver conflitos | [Cópia no fluxo de orientação](../../tests/skip.cjs#L289), [recuperação após duplicar](../../tests/skip.cjs#L785) e [homônimas](../../tests/regression.cjs#L1013). | Faltavam uma cópia bem-sucedida a partir do arquivo com histórico e asserções de nomes exatos para colisões, sufixos e escopos da restauração. |
+| Ordem e sequência | [Sugestão após execução](../../tests/regression.cjs#L221), [sessão sem execução](../../tests/regression.cjs#L778) e [migração em arquivo](../../tests/regression.cjs#L75). | Faltava cruzar ordem e sugestão com arquivamento, restauração e mudança de objetivo. A migração v14 com vínculo histórico divergente não tinha reprodução automatizada. |
+| Histórico e recordes | [Página de histórico com arquivamento](../../tests/regression.cjs#L563) e testes de métricas após finalização. | Faltavam comparações antes/depois de arquivar, restaurar, duplicar e reabrir com uma ficha que já tinha sessões. |
+
+### Cenários adicionados
+
+- O [ciclo da ficha](../../tests/regression.cjs#L1240) verifica listagens, bloqueio durante a sessão ativa, reordenação entre fichas ativas com posição arquivada reservada, restauração e novo arquivamento. Compara ID, objetivo, exercícios, metas, circuito, drop set, rest-pause, cadência, orientações e histórico, incluindo estatísticas, recordes e série histórica por exercício.
+- A [matriz de nomes](../../tests/regression.cjs#L1301) verifica o nome original livre, os sufixos “(restaurada)”, “(restaurada 2)” e “(restaurada 4)”, diferenças de caixa, espaços externos, Unicode canonicamente equivalente, nomes longos, homônimas em objetivos distintos e colisões sem objetivo. A fixture com vínculo órfão valida o retorno sem objetivo e a resolução do nome no novo destino.
+- A [duplicação e os rollbacks](../../tests/regression.cjs#L1353) verificam novo ID, nome “A (cópia 3)”, novos IDs de ocorrência, vínculos da prescrição, edição independente e histórico associado à original. Falhas antes do commit de arquivar, restaurar e duplicar preservam os estados relidos e as linhas das tabelas da ficha.
+- A [sequência automática](../../tests/regression.cjs#L1429) cobre próxima e última executada arquivadas, objetivo sem fichas ativas, retorno de uma ficha intermediária com nome alterado, objetivos independentes, mudança de objetivo, sessão sem esforço e migração v13→v14 com e sem divergência histórica.
+- Os casos reaproveitam o adaptador em `tests/sqlite.cjs` e a fixture de arquivo SQLite de `tests/regression.cjs`. Cada cenário usa um banco sintético isolado e verifica `integrity_check` e `foreign_key_check`. Os fluxos de persistência reabrem a conexão antes de conferir o estado. Foram modificados `tests/regression.cjs` e este acompanhamento.
+
+### Resultados e eficácia
+
+| Execução | Resultado |
+| --- | --- |
+| Suíte completa antes da alteração | 108 passaram, 0 falhas |
+| `node --test --test-name-pattern=F03 tests/skip.cjs tests/regression.cjs` | 20 casos F03 passaram, 0 falhas. O TAP contabiliza também `tests/skip.cjs` como subteste de arquivo, totalizando 21. |
+| `node --test tests/skip.cjs tests/regression.cjs` | 128 passaram, 0 falhas |
+| `npm run typecheck` | Passou |
+| Mesma execução filtrada com mutação em cópia temporária | 9 falhas de nome, 11 casos F03 passaram e o subteste de arquivo passou. |
+
+A mutação substituiu apenas a chamada a `availableName` em `restorePlan` por `plan.name`. Sete casos da matriz falharam, além do retorno sem objetivo e da restauração no meio da sequência. Por exemplo, a ficha ficou com “A” quando o resultado esperado era “A (restaurada 4)”. Na auditoria, a mesma alteração passou pelos 108 testes. A cópia temporária foi removida depois da execução.
+
+Os primeiros ensaios expuseram erros de preparação e expectativa do teste. A fixture passou a usar as chaves reais da cadência, o cenário de recorde ganhou uma marca anterior e a comparação da cópia passou a conferir explicitamente seus novos vínculos internos. A execução final com o código de produção íntegro ficou verde.
+
+### Limitações, B04 e parecer
+
+- A validação e o campo de nome consultados não definem comprimento máximo. O teste protege a preservação de um nome longo com o sufixo completo. A referência a objetivo indisponível é simulada desativando a FK somente para preparar o banco órfão, pois o esquema atual impede a exclusão normal de um objetivo vinculado.
+- O [B04](02_BANCO_DE_DADOS.md#b04--p1--confirmado--sequência-retroativa-atribuída-ao-objetivo-errado) continua reproduzível. Na fixture v13, uma sessão com texto histórico “Base” recebe na migração o ID do objetivo atual “Outro”. A próxima sugestão de “Outro” passa da ficha 1 para a 3. O teste caracteriza o defeito conhecido. A política para vínculos legados incertos continua sem decisão. Tratar B04 separadamente, com decisão de produto sobre vínculo desconhecido, casos de objetivo removido e renomeado, e avaliação de proveniência para bancos já migrados.
+- A evidência vem de SQLite de desktop com dados sintéticos. Atualização em APK, modo avião, encerramento do processo e a ponte nativa do Expo ficam fora desta execução.
+- **F03 apto para encerramento na camada automatizada.** A suíte detecta a regressão de nomes e cobre os contratos atuais de arquivo, restauração e sequência. O B04 permanece aberto como risco de migração legado.
