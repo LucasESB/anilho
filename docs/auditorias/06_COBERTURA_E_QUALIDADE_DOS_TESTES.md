@@ -1,0 +1,240 @@
+# Anilhô · Auditoria 06 — Cobertura e qualidade dos testes
+
+## Resumo executivo
+
+**Parecer: manter a suíte Node como base e complementar os fluxos críticos em camadas.** Os 108 testes passaram em três execuções. A suíte protege transações, isolamento por ocorrência, dados incompatíveis e revisão da ficha com SQLite real de desktop. O relatório de cobertura padrão do Node contabilizou somente o código dos testes e do adaptador. A confiança em persistência nativa, retomada offline e interações da tela continua dependendo de validação em build instalado.
+
+As primeiras entregas recomendadas são verificar atualização e reabertura offline de um APK com dados sintéticos, fixar a semântica de restauração e sequência em testes de domínio e automatizar a ligação entre o registro de uma série e a recuperação do erro na interface.
+
+## Metodologia e inventário
+
+Base `6a9f59d`, árvore inicialmente limpa, Windows/PowerShell, Node 22.21.0, npm 11.6.2 e SQLite do Node 3.50.4. Foram considerados AGENTS, especificação, os nove relatórios anteriores, os scripts de benchmark, os testes, as configurações e os caminhos de produção associados. A leitura dos relatórios distingue evidência histórica de verificação nesta etapa. Os testes e experimentos usaram dados sintéticos.
+
+| Arquivo | Casos | Escopo e isolamento |
+| --- | ---: | --- |
+| [skip.cjs](../../tests/skip.cjs) | 62 | `node:test` + `node:assert/strict`. Integração de domínio/SQL em `:memory:`, migrações, validação, falhas injetadas e testes de `Operations`. Alguns cenários recriam o adaptador sobre a mesma conexão para verificar releitura. |
+| [regression.cjs](../../tests/regression.cjs) | 46 | Integração com `fixture.db` sob `anilho-test-*` exclusivo por caso, fechamento/reabertura real, testes de funções, relógio simulado e fragmentos de interface. `t.after` fecha o banco e remove a pasta. |
+| [sqlite.cjs](../../tests/sqlite.cjs) | 0 | Adaptador comum com `DatabaseSync`, transpilação em memória, mapa manual de imports, AsyncStorage simulado e ganchos antes da escrita, antes/depois do commit e antes da confirmação. |
+| [benchmarks](benchmarks/) | 0 na suíte | Dois scripts avulsos de desempenho. Evidência de escala nos relatórios 04 e 04.01. |
+
+Casos parametrizados contam separadamente. Cada fixture instancia sua API e sua fila. Há reutilização de estado intencional dentro de cenários integrados e isolamento entre os dois arquivos pelo runner. A suíte usa o sequenciamento comum de casos no arquivo. A simulação de relógio altera o contexto do processo e deve ser considerada antes de habilitar concorrência dentro dele. A estrutura é suficiente para a integração de domínio atual. Os dois arquivos longos, com catálogos de cenários heterogêneos, já dificultam descobrir onde uma regra está protegida.
+
+`package.json` oferece `start` e `typecheck`. O comando de regressão é explícito, pois os nomes atuais não seguem a convenção de descoberta automática. `tsconfig.json` estende o Expo em modo estrito. Não há script npm de teste, cobertura ou lint, configuração de Jest, E2E ou workflow versionado. `eas.json` contém perfil de distribuição interna Android APK. Há remoto `origin`; a execução de CI no provedor não foi verificada.
+
+## Execuções
+
+| Execução | Casos | Passaram | Falhas / cancelados / ignorados / TODO | Duração do runner | Parede |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 1 | 108 | 108 | 0 / 0 / 0 / 0 | 8,491 s | 8,557 s |
+| 2 | 108 | 108 | 0 / 0 / 0 / 0 | 11,508 s | 11,575 s |
+| 3 | 108 | 108 | 0 / 0 / 0 / 0 | 10,162 s | 10,315 s |
+
+Comando das três execuções: `node --test tests/skip.cjs tests/regression.cjs`. Mediana de 10,162 s e amplitude de 3,017 s. Houve carga concorrente de verificação e empacotamento, logo a série serve para verificar estabilidade funcional e dar ordem de grandeza do tempo. A comparação não atribui a variação a casos específicos. As execuções separadas passaram com 62 e 46 casos. A inspeção antes/depois não apontou novos diretórios `anilho-*` persistentes atribuíveis à suíte. Esse teste não cobre abandono de pasta após interrupção forçada do runner.
+
+- `npm run typecheck` passou.
+- `npx expo export --platform all --output-dir .expo-export` passou com Metro em modo offline e dependências já presentes. Produziu bundles Hermes de iOS e Android. O export é uma verificação de empacotamento. A execução do aplicativo e de sua ponte nativa exige build instalado.
+- `node --test --experimental-test-coverage tests/skip.cjs tests/regression.cjs` passou com 108 casos em 31,598 s sob carga concorrente.
+
+## Cobertura de código
+
+| Arquivo exibido pelo Node | Linhas | Branches | Funções |
+| --- | ---: | ---: | ---: |
+| `tests/regression.cjs` | 100,00% | 99,65% | 95,77% |
+| `tests/skip.cjs` | 100,00% | 100,00% | 97,66% |
+| `tests/sqlite.cjs` | 100,00% | 100,00% | 100,00% |
+| Agregado do relatório nativo, restrito a esses três arquivos | 100,00% | 99,81% | 96,79% |
+
+O Node 22 tem restrições no relatório para cobertura com source maps e para inclusão de arquivos que não entraram no grafo. Nesta configuração, até os módulos TS carregados por `require` direto ficaram fora da tabela. `storage`, `persisted`, `planEditor` e `planChanges` são transpilados como CommonJS e avaliados com `new Function` sem identidade de arquivo-fonte para o relatório. A renderização de `PlanReview` e `RestTimer`, o recorte do gráfico e os recortes de foco passam por stubs ou execução de texto. [Node 22 · coleta de cobertura](https://nodejs.org/download/release/v22.21.0/docs/api/test.html#collecting-code-coverage)
+
+| Módulo de produção | Evidência qualitativa | Linhas / funções / branches |
+| --- | --- | --- |
+| `storage.ts`, `persisted.ts` | Muitas transações e validadores executados. Abertura nativa, fonte legada real e combinações de versões antigas ficam fora do ambiente. | Indisponível |
+| `workout.ts`, `planEditor.ts`, `planChanges.ts` | Regras de treino, metas e revisão exercitadas. Conversão de carga, normalização e limites têm lacunas de asserção. | Indisponível |
+| `operations.ts`, `draftWrites.ts`, `progress.ts`, `restClock.ts`, `reorderWindow.ts` | Módulos carregados diretamente com asserções de estado, tempo, cancelamento e resultados. | Indisponível |
+| `App.tsx`, `ui.tsx`, `PlanReview.tsx`, `RestTimer.tsx`, `ExerciseHistoryChart.tsx` | Fragmentos executados ou JSX simulado. Ciclo de vida, interações e composição da árvore React Native ficam sem medição. | Indisponível |
+| `index.ts`, `ProgressViews.tsx`, `ReorderList.tsx`, `CadenceGuide.tsx`, `theme.ts` | Presentes no app ou no empacotamento. Sem execução representativa desses módulos na suíte. | Indisponível |
+
+Porcentagem de código executado informa passagem por instruções. Proteção funcional exige que a asserção diferencie resultado válido e regressão, inclusive estados após reabrir. Antes de estipular percentuais, validar a instrumentação com um TS conhecido, um TSX renderizado e um arquivo deliberadamente não carregado. Exigir mapeamento de linhas para o fonte e publicar o denominador por camada.
+
+## Matriz funcional
+
+**Adequada** indica proteção automatizada do contrato central da camada testada. **Parcial** indica cenários centrais protegidos com lacunas relevantes. **Insuficiente** indica execução indireta ou centrada em casos vizinhos. **Sem cobertura** indica ausência de teste pertinente. **Nativa** indica que a evidência decisiva depende de build ou aparelho. S = `tests/skip.cjs`, R = `tests/regression.cjs`. Os números referem-se à linha inicial dos casos.
+
+| Funcionalidade | Classificação | Evidência e lacuna |
+| --- | --- | --- |
+| Primeira abertura offline | Nativa | S:59 e R:600 demonstram bootstrap de SQLite simulado e carga inicial. Instalação limpa, fontes e navegação inicial em modo avião pendentes. |
+| Cadastro e edição de objetivos | Parcial | R:123,912 criam objetivo e renomeiam com dados vinculados. Vazio e descoberta do CTA carecem de contrato próprio. |
+| Cadastro, edição e duplicação de fichas | Parcial | S:289,785,986, R:1013. Cópia e independência protegidas. Editor completo, destino e perdas ao sair pendentes. |
+| Arquivamento e restauração | Insuficiente | S:289,478,599,880 e R:600,912,985. Bloqueios e erros têm proteção. Lote de restauradas com colisão, posição e objetivo ausente sem cenário dedicado. |
+| Biblioteca de exercícios | Parcial | R:761 protege busca sem acento e prioridade. Cadastro local, reclassificação e duplicatas não têm contrato dedicado. |
+| Sequência automática | Parcial | R:221,778 e S:74 testam sugestão e sessão sem execução. Arquivar/restaurar e atribuição retroativa B04 ficam abertas. |
+| Início e retomada | Parcial | S:74,911 e R:75,600. Persistência coberta. Encerramento real do processo e modo avião pendentes. |
+| Registro de séries | Adequada | R:1053 e S:848 testam conclusão fora de ordem, duplicidade, progresso e commit com confirmação perdida. O gesto e a edição na tela são nativos. |
+| Carga em branco e zero | Adequada | R:221 e S:1005, mais caso V de R, verificam distinção em execução e importação. |
+| Conversão e decimais | Insuficiente | Valores em gramas em S:571 e R:221. Falta tabela de vírgula/ponto, precisão, limites, inválidos e ida/volta. |
+| Drop set | Adequada | S:143 e R:411,862 cobrem etapa, interrupção e retomada. |
+| Rest-pause | Adequada | S:143 e R:298,862 cobrem etapas, referência e bloqueios. |
+| Super slow | Adequada | S:143,594–734 e R:862 cobrem método e cadência inválida. Guia em aparelho pendente. |
+| Circuitos | Adequada | S:134,190,452 e R:862 conferem estações, voltas, fila e bloqueios. |
+| Cronômetro de descanso | Parcial | R:625,645,823 e S:74 cobrem prazo, pausa, vencimento e retomada simulada. Suspensão do SO, vibração e anúncio exigem aparelho. |
+| Substituição de exercícios | Adequada | R:490,1013 e S:116,207,289 validam isolamento, atomicidade, origem e referência. Seleção, Voltar e limpeza do texto digitado exigem testes de tela. |
+| Inclusão e remoção de exercícios | Adequada | R:1013 e S:190,571 cobrem repetição, falha transacional e identidade. |
+| Inclusão e remoção de séries | Adequada | S:520 e R:956,1053 verificam fallback, fila, identidade e rollback. |
+| Desfazer operações | Parcial | R:426,956 verifica restauração e renumeração. Ação temporária, foco e expiração sem teste de interação. |
+| Exercícios pulados | Adequada | S:74–163 e R:389–442,777–815. Inclui revisão, reabertura, bloqueios e descarte. |
+| Reordenação | Parcial | S:164,190,452 e R:761 verificam persistência, blocos e janela. Arraste, seleção e retorno não executados. |
+| Observações | Adequada | S:207,244 e R:298 cobrem associação, troca, referência, empates e ausência de texto. |
+| Orientações permanentes | Adequada | S:264,289,333 cobrem cópia, migração e métodos. Leitura expandida exige aparelho. |
+| Finalização parcial e completa | Adequada | R:221,389,518,778 e S:848 sustentam métricas, revisão, descarte e confirmação perdida. |
+| Atualização opcional da ficha | Adequada | S:355–587 e R:135,985, mais A03. Conflitos, metas, atomicidade e prévia. Retorno do detalhe ainda precisa de teste de tela. |
+| Histórico | Adequada | R:537,563,912 e S:74,623 cobrem páginas, empate, filtros, detalhe e isolamento. Retorno visual separado. |
+| Calendário | Parcial | R:331,351,377 cobre dias pulados, mistos e fronteiras locais. Navegação, estados visuais e mudança de fuso em aparelho pendentes. |
+| Estatísticas | Parcial | R:221,351,537 cobre período, métricas e paridade. Interface, filtros sobrepostos e escala fora dos casos completos. |
+| Gráficos de evolução | Parcial | R:209,221 valida pontos de carga, repetições e volume em função recortada. Seleção, virtualização e acessibilidade SVG pendentes. |
+| Recordes pessoais | Adequada | R:443,472,518,1053 testa empate, recuo de relógio, melhor marca e paridade entre telas no modelo. |
+| Recuperação de erros | Parcial | S:745–922 e R:692,956 cobrem rollback, recibo, retry de leitura e estado obsoleto. Botões, Voltar Android e encerramento do processo ainda exigem evidência. |
+| Acessibilidade | Nativa | R:816,1093,1153 protege texto falado e pedidos de foco. TalkBack, VoiceOver, contenção de painel, escala e alvos exigem aparelho. |
+
+## Banco de dados e persistência
+
+| Aspecto | Proteção e limites |
+| --- | --- |
+| Esquema v21 e saltos | Bootstrap 0→21 percorre as migrações com dados vazios ou importados. S:16 ancora v11/v12, S:74,164,264,440 ancora v16/v17/v19/v20, R:75 ancora v12/v15 com arquivo real e retomada após falha induzida. Fixtures tardias de S removem colunas de banco novo. A suíte não mantém amostras de cada versão publicada nem cobertura individual com dados representativos para v1–10, v13–14 e v18. |
+| Integridade referencial | Verificações `foreign_key_check` e `integrity_check` em S:55 e R:63. IDs lógicos, valores extremos e duplicatas que não são barradas pelo esquema exigem oráculos de domínio adicionais. |
+| Transações / rollback | S:394,828 e R:956,1013 injetam falhas intermediárias e verificam estado anterior, ordem, restauração e atomicidade. R:75 interrompe migração entre versões e em escrita escolhida. Processos mortos durante WAL/commit são outro caso. |
+| Concorrência | S:427,785,807,880 e R:666,721,1053 verificam fila, toques duplicados, cancelamento e leitura obsoleta em uma API. A execução síncrona das instruções do adaptador reduz a variedade de interleavings da ponte. |
+| Confirmação perdida | S:807,848,868,880 exercita falha antes e depois do commit e indisponibilidade da consulta do recibo. Protege a forma do resultado e a não repetição. O recibo é temporário por conexão. Reabrir banco e reencontrar domínio é uma garantia distinta de consultar o recibo na mesma conexão. |
+| Dados incompatíveis e serializados | Oito casos B02 e sete A03 em S. Fotografias das tabelas, recusas e isolamento, com lote legado esparso, referência, rascunho e cadência. R:912 combina fontes. Reset nativo do storage, falha de I/O e avisos da interface não são reproduzidos. |
+| Rascunho e importação | S:16,923,970–1049 e R:75,666,692 protegem texto em edição, escopo, interrupção e rollback. O stub devolve sempre o valor injetado. A abertura real via AsyncStorage e a investigação do caso B03 permanecem separadas. |
+| Sessão ativa, descanso e histórico | R:75 e S:74,164,264 comparam preservação após saltos. S:440 protege ausência de referência histórica. Falta atualizar um build instalado e consultar a sessão e o histórico após reiniciar em modo avião. |
+
+O SQL executa em SQLite real com `BEGIN/COMMIT/ROLLBACK`. O adaptador transforma `lastInsertRowid`, simula abertura e mantém `closeAsync` vazio. No arquivo de teste, a fixture controla o fechamento. Banco em memória tem regras de journal diferentes de um arquivo aberto em WAL. Produção abre `anilho.db`, ativa WAL/FKs e usa fila e `withTransactionAsync`. O SQLite do SO/Expo, a ponte assíncrona, permissões, locks entre conexões, recuperação do journal e encerramento do processo não são substituídos por um teste com `DatabaseSync`. A própria documentação do Expo descreve a interação entre `withTransactionAsync` e consultas concorrentes. A fila de Anilhô reduz essa superfície e merece um teste com o app instalado. [Código de abertura e fila](../../src/storage.ts#L68) · [Adaptador](../../tests/sqlite.cjs#L15) · [Expo SQLite SDK 58](https://docs.expo.dev/versions/v58.0.0/sdk/sqlite/)
+
+## Rastreabilidade das auditorias anteriores
+
+**Nativo** indica o que resta verificar em build instalado. Quando a regra é de domínio, a coluna final concentra a extensão automatizada. Os identificadores D desta matriz pertencem à auditoria de desempenho, independentes das decisões de produto D1–D6.
+
+| ID | Problema original e situação atual | Regressão e adequação | Nativo e extensão recomendada |
+| --- | --- | --- | --- |
+| A01 | Versão de trabalho irrecuperável pelo HEAD. Baseline versionada, árvore limpa no início da auditoria. | Sem caso aplicável. Git é a evidência. | Nenhum. Rodar verificações em checkout limpo. |
+| A02 | Falha bloqueava navegação. Operações recuperáveis e recibo implementados. | S:745–922 e R:692,956, proteção forte da fila e parcial da tela. | Voltar, cancelar sem perder texto, falha persistente e retomada. RNTL para ligação dos comandos. |
+| A03 | JSON externo aceitava formato incompatível. Validadores implantados. | S:923–1049 e R:912, proteção forte com diversas classes e snapshots. | Identificação de avisos, retorno e fonte real do legado. |
+| A04 | Editar série relia sessão inteira e resultado era ambíguo. D06 otimizou persistência e hidratação em caminhos quentes. | R:956,1053, proteção de estado/IDs. Sem orçamento de trabalho na edição. | Teclado e latência. Verificar conflito entre operações e cardinalidade em carga sintética. |
+| A05 | Homônimas no mesmo destino ficavam indistinguíveis. Há validações de escopo e nomes disponíveis para cópia/restauração. | R:1013, parcial. Falta matriz do destino e sufixo na restauração. | Escolha visual em objetivos distintos. Teste de nomes normalizados e colisões. |
+| A06 | Estado acoplado de edição e navegação. Mitigado por Operations, rascunhos e coordenação de foco. | S:745,785,911 e R:666,1153, parcial. | Cancelar com edição, voltar de painéis e recuperar dados confirmados. |
+| A07 | Consultas periódicas liam relatório global. D01 otimizou páginas/períodos. | R:537,563, boa paridade funcional. Sem guarda de custo. | Alternar filtros rapidamente e medir no aparelho. Teste de escopo de leitura. |
+| A08 | Interface e persistência não exercitadas em conjunto. Lacuna permanece. | R:135,823,1093,1153 simula partes. Insuficiente para contrato de tela. | E2E offline e RNTL do registro com confirmação perdida. |
+| A09 | Representações paralelas de série/atividade. Exposição residual de manutenção. | R:221,862,1053, parcial por cenários. | Conferir projeções concordantes em treino e detalhe. Matriz pequena de estados e métodos. |
+| A10 | Identidade do objetivo histórico dependia do texto. A identidade por ID coexiste com snapshots e migração retroativa. | R:912,949 cobre renomear, proteção indireta. B04 permanece. | Renomear com sessão ativa. Cobrir objetivo removido/movido e recorte histórico. |
+| A11 | Especificação misturava proposta e entrega. O texto ainda tem proposta de divisões e calendário futuro junto de regras entregues. | Sem teste aplicável. | Nenhum. Conferir documentação de aceite com o fluxo entregue. |
+| A12 | Loader conhece grafo de imports manualmente. Ainda presente em `sqlite.cjs`. | O uso acusa algumas dependências ausentes durante execução. Proteção limitada a caminhos acionados. | Nenhum. Validar loader e rastreabilidade de cobertura. |
+| B01 | Rascunho incompatível bloqueava 12→13. Correção versionada. | S:16 e R:75,912, adequada no adaptador. | Atualizar APK com rascunho alheio; comparar após reabrir. |
+| B02 | Cadência inválida impedia abertura geral. Isolamento e bloqueio seletivo implementados. | S:599–734 e R:600,912, adequada em banco. | Aviso identificável e sessão inválida ainda ativa. Cobrir abertura e cancelamento na tela. |
+| B03 | Importação pode ser ignorada definitivamente pelo fluxo automático. A03 valida e preserva a origem. Reprocessamento posterior permanece em aberto. | S:970,1005,1033 e R:912, adequados para lote e rollback testados, insuficientes para matriz do fluxo original. | Atualizar de build legado real com dados parciais. Exercitar chave ausente/inválida e banco já inicializado. |
+| B04 | Migração atribui sequência a objetivo atual em vez do objetivo histórico. Risco segue registrado. | R:75,221,778 cobre migração e sequência sem esse oráculo. | Ver recomendação F03. Sem dependência nativa para reproduzir a regra. |
+| B05 | Gravação atrasada pode atingir ocorrência substituída. Nota valida identidade efetiva. Risco nos demais comandos segue registrado. | S:207 e R:490,1013 protegem troca, parcial para edição atrasada. | Testar digitação que cruza troca e confirmar destino por identidade efetiva. |
+| B06 | Esquema protege de forma parcial identidade lógica e domínio numérico. Validação local tem alcance delimitado. | S:55,553 e R:63,1053, parcial. | Sem dependência inicial. Tabela de limites e integridade após rejeição. |
+| B07 | Estatísticas curtas pagavam custo global. D01 limitou consultas por período. | R:537,563, boa paridade e proteção parcial de volume de trabalho. | Medir período curto com histórico grande. |
+| B08 | Referências antigas acumulam JSON. D11 limpa novos descartáveis e preserva casos relevantes. | R:735, adequada para retenção seletiva. | Nenhum para regra. Auditar volume em manutenção futura. |
+| C01 | Observação anterior vinha da ocorrência errada. Corrigido. | R:298, cinco variantes com método, empate, vazia e interrompida. Adequada. | Ver expansão do texto e troca. |
+| C02 | Dia só com pulados contava frequência. Corrigido. | R:331–388, adequada para domínio e respaldada por mutação. | Testar mudança de fuso e seleção de dia. |
+| C03 | Última pendência disponível não abria a revisão. Corrigido. | R:389,411,426 verifica decisão, descanso e desfazer. Parcial na ligação com tela. | Concluir e ver revisão abrir mantendo sessão. |
+| C04 | Relógio regressivo fazia recorde anunciado sumir. Corrigido. | R:443 e 472, adequada para ordem e consistência. | Conferir aviso visual/falado e detalhe após reabrir. |
+| C05 | Comando de descarte aceitava pulados. Corrigido. | R:777–815, adequada para rejeição e sessão vazia legítima. | Conferir confirmação, cancelamento e histórico. |
+| C06 | Prazo vencido sem zero visível. Corrigido. | R:823, parcial pela renderização simulada. | Bloquear/desbloquear e observar zero no compacto e painel. |
+| D01 | Histórico e estatísticas globais. Consultas paginadas e por período. | R:537,563, adequada na paridade e parcial para custo. | Alternar filtros e rolar. Medir consultas com IDs dispersos. |
+| D02 | Referência histórica cara no caminho crítico. Busca limitada por consulta direcionada. | R:490 e 298, boa proteção semântica. | Reabrir e substituir com histórico grande. Conferir tempo e preenchimento. |
+| D03 | Conclusão carregava marcas em excesso. Consulta otimizada. | R:472,443, adequada para recorde. | Medir conclusão com histórico longo e verificar aviso. |
+| D04 | Finalização agregava marcas antigas dentro da escrita. Otimizada. | R:518,221, S:848, adequada para resultado e recuperação. | Testar resposta da finalização com histórico longo. |
+| D05 | Bootstrap hidratava fichas e agregados em excesso. Carga adiada. | R:600, boa proteção da API. | Primeira abertura e retomada offline em APK. |
+| D06 | Sessão extensa relida a cada alteração. Hidratação e escritas em lote otimizadas. | R:956,1013,1053 e benchmark 04. Adequada para invariantes, parcial em escala. | Latência e duplo toque durante rolagem. |
+| D07 | Histórico individual montava tudo. Listas virtualizadas, consulta ainda traz o período. | R:209,221, adequado para pontos amostrados e insuficiente para renderização. | Fluidez, janela, toque no ponto e leitor. |
+| D08 | Timer atualizava a tela várias vezes por segundo. Isolado e orientado a prazo. | R:625,645,823, boa proteção de tempo. | App suspenso, retomada e encerramento. |
+| D09 | Rascunho gravava ficha inteira a cada mudança. Coalescência incorporada. | R:666,692, adequada para fila e falha. | Digitar, voltar e matar o processo durante a edição. |
+| D10 | Consultas antigas mantinham estado e recursos. Cancelamento aplicado. | R:563,721, S:764,911, adequada para cancelamento lógico. | Navegação rápida, desmontagem e retenção de memória. |
+| D11 | Referências cresciam com o histórico. Limpeza seletiva. | R:735, S:427,499, adequada para preservação e conflito. | Aplicar revisão a partir de resumo offline. |
+| D12 | Catálogo e reordenação montavam tudo. Índice e janelas adicionados. | R:761 protege busca e limites. Parcial para interação. | Arrastar, rolar fora da janela e mover com leitor. |
+| RD01 | Página fica mais cara quando IDs ficam dispersos por data. Risco registrado em 04.01. | R:563 protege paridade, benchmark histórico explora custo. Sem limite permanente. | Medir aparelho representativo e separar contagem de trabalho de latência. |
+| E01 | Rodapé em descanso perdia contexto. Contexto visível junto ao registro, RE03 ainda pendente em escala alta. | R:823 e 1153 indiretos. | Teste do contexto/CTA e aparelho compacto. |
+| E02 | Foco assistivo dependia do padrão. Coordenação RE02 implementada. | R:1093,1153, parcial com mocks. | Contenção, ordem e retorno em TalkBack e VoiceOver. |
+| E03 | Entradas de objetivo vazio e exercício pouco explícitas. CTAs adicionados. | R:123,761 só dados/busca. Insuficiente. | Tarefas de descoberta e RNTL para estado vazio/sem resultados. |
+| E04 | Finalização parcial escondida. Atalho implementado. | R:389–442, domínio e decisão. Sem ligação com botão. | Abrir, cancelar e confirmar com teclado/pulados. |
+| E05 | Revisão vinha pré-selecionada. Seleção vazia e comparação RE01. | R:135 protege estado fornecido e comparação. Parcial para inicialização real e retorno. | Exercitar fluxo de seleção, detalhes e aplicar apenas o escolhido. |
+| E06 | Meta, registro e referência competiam. Rótulos revistos. | R:221,490 dado correto. Insuficiente para apresentação. | Consultar vírgula, branco, zero e substituição com leitor. |
+| E07 | Campo de meta pouco distinguível. Bordas, unidade e validação expostas. | R:135 e S:394 testam metas. Sem contrato de foco e erro do campo. | Fonte alta e contraste na academia. RNTL para erro e rótulo. |
+| E08 | Detalhe de circuito em alvo pequeno. Pressable declarado com mínimo de 48. | S:452 e R:761, indiretos. | Medir alvo, abrir detalhe sem mover e validar setas. |
+| E09 | Volta da prévia perdia lista. Retorno explícito, complementado em RE04. | R:563 protege filtros/páginas. Sem teste direto da posição/foco. | Voltar por X, navegação e sistema com item fora do topo. |
+| E10 | Anúncios e desfazer transitórios. Duração verbalizada e coordenação implementadas. | R:816,1093,1153, parcial. | Escutar uma fala por evento e acionar Desfazer antes do prazo. |
+| E11 | Timer recolhido pouco legível. Escala alterada. | R:823 verifica zero/estado, sem layout. | Luz, escala, espaço e leitura de relance. |
+| RE01 | Prévia perdeu comparação. Antes/Depois recompostos por ocorrência. | R:135, adequada para resultado combinado. Navegação e eventos simulados. | Revisão em fonte alta, alterar meta, abrir detalhe e voltar. |
+| RE02 | Transições centrais dependiam do foco do SO. Pedidos coordenados adicionados. | R:1093,1153, parcial. Host de foco simulado. | Leitor nativo com teclado, pausa e recuperação. |
+| RE03 | Texto e campos perdiam área útil em escala alta. Alteração estrutural parcial. | Sem regressão direta. R:823 e RE02 somente adjacentes. | A/I-03-02, nome longo, teclado e CTA no compacto. |
+| RE04 | Volta da consulta perdia posição e acionador. Seletor corrigido em `6a9f59d`, mantém lista montada e usa alvo por ID. | Sem teste do seletor. R:1093 verifica mecanismo genérico. | A/I-04-01, X/Voltar, rolagem e foco com fallback. |
+
+Sínteses históricas consultadas: [01](01_ARQUITETURA_E_QUALIDADE.md), [02](02_BANCO_DE_DADOS.md), [02.01](02_01_REGRESSAO_ESTABILIZACAO.md), [03](03_REGRAS_DE_NEGOCIO.md), [04](04_DESEMPENHO_E_RECURSOS.md), [04.01](04_01_REGRESSAO_DESEMPENHO.md), [05](05_USABILIDADE_EXPERIENCIA_ACESSIBILIDADE.md), [05.01](05_01_VALIDACAO_USABILIDADE.md), [05.02](05_02_VALIDACAO_RE03_RE04.md).
+
+## Qualidade e sensibilidade a regressões
+
+- Os melhores casos verificam conteúdo relido, estabilidade de ID, snapshots antes/depois, efeitos em outras ocorrências e histórico. A02, A03, B02 e os rollbacks em R:956 colocam asserções dos dois lados da falha. Casos que apenas executam a operação, como o par arquivar/restaurar em S:306–307, recebem confiança das asserções posteriores sobre orientação. Isso não verifica nome e posição por si só.
+- Repetir cadência inválida em S e no cenário I de R tem valor por combinar outras fontes no segundo caso. As duas fixtures repetem criação e preparação de treino, com nomes curtos de cenários (`F`, `I`, `N`, `X`, `S`), configuração via SQL e casos longos. Separar domínios quando houver alterações e conservar o cenário integrado reduz diagnóstico e duplicação sem perder a interação entre recursos.
+- Textos e nomes de funções delimitam recortes de código em R:209,1093,1153. Alterar a estrutura mantendo o comportamento pode quebrar o teste. Substituir a ligação de estado/eventos em `App.tsx` pode deixar o recorte verde mesmo com a tela quebrada. R:16 e 823 simulam JSX/hooks e verificam texto/props. Esses stubs deixam de reproduzir efeitos, atualizações e gestos reais.
+- Relógio fixo e timers controlados evitam depender da velocidade em R. Várias fixtures de S usam relógio real com descanso ativo. Pausas extremas do processo e diferenças de fuso são uma possibilidade, sem instabilidade vista nas três rodadas. O ensaio `TZ=America/New_York` com filtro `C02|C04|D08` passou com 6 casos, em 0,885 s do runner. Falta caso que atravesse efetivamente a troca de horário de verão.
+- As falhas por correspondência de SQL têm boa localização transacional. Refatorações de query podem mudar o ponto de injeção. Conservar um marcador verificável de que a falha ocorreu no estágio pretendido e conferir estado após reabrir.
+
+### Mutações controladas
+
+Cada variante rodou a suíte completa em cópia temporária com `src`, `tests`, `App.tsx` e metadados mínimos de módulo, usando as dependências já presentes. Cada modificação foi isolada.
+
+| Alteração | Resultado | Interpretação |
+| --- | --- | --- |
+| `calendarFrequency` soma 1 quando o dia tem sessão sem execução | 3 falhas, R:331,351,377 | C02 detecta a regressão em dados integrados e na fronteira local. |
+| `addSet` deixa de conferir `expectedLastId` | 1 falha, R:1053 | Há oráculo para o toque duplicado na persistência. O debounce de tela é outra camada. |
+| `restorePlan` retorna sem efetuar a operação | 2 falhas, R:912 e S:289 | A suíte detecta restauração ausente e a perda dos respectivos contratos de cadência/orientação. |
+| `restorePlan` usa o nome original diretamente e ignora `availableName` | 108 passaram, 0 falhas | A alteração elimina a resolução de colisões. A suíte detecta a ausência da restauração inteira, mas deixa passar essa regressão específica. |
+
+A leitura direta de JSON de `NODE_V8_COVERAGE` registrou scripts com URL para os três arquivos de teste e 22 entradas sem URL no conjunto coletado. Não forneceu associação verificável de linhas TS/TSX por arquivo. A captura foi removida após inspeção.
+
+## Interface e ponta a ponta
+
+O projeto declara Expo `~58.1.5`, React Native `0.88.2`, React `19.3.0` e TypeScript `~6.0.3`. Nenhuma ferramenta abaixo foi instalada ou validada por execução nesta etapa.
+
+| Ferramenta | Compatibilidade e utilidade | Custo e limite |
+| --- | --- | --- |
+| Jest com `jest-expo` | Expo documenta Jest 30 com preset do SDK 58. Pode rodar no Windows e transformar TS/TSX. Manter `tsc` para checagem de tipos e delimitar tipos globais dos testes. | Baixo a médio. Preset simula módulos nativos. Usar em conjunto com RNTL para interações. [Expo](https://docs.expo.dev/develop/unit-testing/) |
+| React Native Testing Library | Renderiza árvore React para eventos, papéis, rótulos e estado. Selecionar a versão indicada pelo preset do SDK e confirmar resolução de peers com React 19.3 antes de incorporar. Anilhô usa navegação em `App.tsx`, sem depender dos helpers de Expo Router. | Médio. Mocks de storage/AppState e foco com escopo controlado. Útil para salvar série, Voltar de revisão e estados de erro. Sem ponte nativa ou leitor real. [Expo](https://docs.expo.dev/develop/unit-testing/) · [RNTL](https://callstack.github.io/react-native-testing-library/) |
+| Maestro | Interage com app instalado por sua árvore acessível, sem acoplamento ao compilador TS ou à versão interna do React. Android é o primeiro alvo viável no Windows com SDK/emulador e ferramenta compatível. iOS exige simulador macOS ou serviço de execução. | Médio. APK com bundle local e dados isolados, seletores estáveis e espera por estados. Usar cenário pequeno. Modo avião e atualização podem exigir preparação externa ao fluxo. [Maestro](https://docs.maestro.dev/get-started/quickstart) · [Expo Workflows](https://docs.expo.dev/eas/workflows/examples/e2e-tests/) |
+| Detox | A matriz oficial lista RN 0.77–0.84 na New Architecture. RN 0.88.2 está fora da faixa afirmada. Integração Expo é comunitária. Exigiria prova de compatibilidade e builds nativos específicos, com Xcode para iOS. | Alto. Sincronização com o app é atrativa para conjuntos maiores, mas a instalação e manutenção nativas são desproporcionais ao piloto. [Detox](https://wix.github.io/Detox/docs/introduction/environment-setup/) |
+
+Piloto de interface: registro em um toque com metas preenchidas, ativação e desativação de ações durante gravação, perda de confirmação seguida de leitura segura, seleção da revisão preservada ao voltar e retorno da consulta do candidato com a mesma lista. Piloto E2E Android: primeira abertura com rede desativada, criação de objetivo/ficha, conclusão em descanso, encerramento e retomada, finalização parcial e conferência no histórico. Ensaio de atualização separado: instalar versão anterior com fixture sintética, atualizar sem limpar dados e conferir sessão, descanso, histórico e rascunho. Em Android/iOS, validar manualmente leitor, escala alta, teclado, anúncios e áreas de toque.
+
+## Achados
+
+| ID · prioridade · categoria | Evidência e teste existente | Regressão e impacto | Recomendação · complexidade · aceite |
+| --- | --- | --- | --- |
+| F01 · P1 · Persistência nativa de atualização e retomada | [Abertura e migrações](../../src/storage.ts#L68), [adaptador](../../tests/sqlite.cjs#L15), M12/M15 em R:75 e D05 em R:600. Sem upgrade de app instalado nesta etapa. | App pode abrir com falha após upgrade, ou perder treino/descanso confirmado ao reabrir offline. | APK de teste com atualização sintética, primeira abertura e retomada offline. Média. Aceite: preservar estado, contagens, rascunho e histórico em dois caminhos, upgrade e instalação limpa. |
+| F02 · P1 · Contrato de registro e recuperação na tela | [App](../../App.tsx), [Operations](../../src/operations.ts), A02 em S:745–922 e recorte R:1153. | Um callback pode repetir escrita ou perder entradas mesmo com controlador correto. | Piloto RNTL sobre eventos e estado resultante. Média. Aceite: toque concorrente gera um comando, falha mantém entradas, retry repete só leitura e reabertura mostra uma conclusão. |
+| F03 · P1 · Arquivo/restauração e sequência | [Regra de nome](../../src/storage.ts#L863), [restauração](../../src/storage.ts#L884), S:306,880 e R:221,1013. Os 108 casos passaram após remover só a resolução do nome restaurado. B04 tem risco residual. | Nome colide no destino ou sugestão aponta ficha errada após arquivar, restaurar ou mover objetivo. | Casos SQL dedicados. Baixa a média. Aceite: preservar ID e posição, conferir sufixos e fallback sem objetivo, sequência entre fichas ativas e regra explícita para migração de sessão antiga. |
+| F04 · P2 · Cobertura sem fontes de produção | [Loader](../../tests/sqlite.cjs#L5) e [recortes](../../tests/regression.cjs#L209). Tabela nativa só inclui testes. | Indicador pode aparentar cobertura alta mesmo com módulo crítico fora do denominador. | Provar instrumentação mapeada por camada. Média. Aceite: TS/TSX com linhas/funções/branches demonstráveis, zeros ou exclusões explícitas com motivo, teste do mapeamento. |
+| F05 · P2 · Validação de cargas, entrada e limites | [Conversão](../../src/workout.ts#L342), S:1005 e R:221. Distinção nulo/zero bem protegida, entradas-limite pouco delimitadas. | Carga decimal vira outro valor, arredondamento diverge ou domínio aceita valor inválido. | Tabela pequena para conversão, apresentação e persistência. Baixa. Aceite: equivalência vírgula/ponto, entradas inválidas, fronteiras e ida/volta mantêm a unidade e a distinção zero/nulo. |
+| F06 · P2 · Acessibilidade e retornos de tela | [Seletor](../../App.tsx#L1481), [testes de foco](../../tests/regression.cjs#L1093), RE03 e RE04. | Voltar perde candidato ou foco, teclado e fonte alta ocultam exercício/CTA. | RNTL com eventos de retorno e roteiro em aparelhos reais. Média. Aceite: item, filtro, rolagem e foco recuperados, alvo alternativo quando removido e ação acessível em escala alta. |
+| F07 · P2 · Regressão de desempenho sem guarda reproduzível em CI | [Paginação](../../src/storage.ts#L1644), R:537,563 e benchmarks 04.01. | IDs dispersos e aumento do histórico tornam consulta lenta com resultado funcional correto. | Isolar consulta com dados dispersos e verificar escopo/volume. Média. Aceite: mesma paridade funcional, critério estrutural automatizado e referência de latência no aparelho. |
+| F08 · P2 · Comandos de qualidade dependem de execução manual | [Scripts](../../package.json#L6), [perfil EAS](../../eas.json). Typecheck e export executáveis, sem workflow versionado. | Mudança pula regressão ou só falha no empacotamento na publicação. | Scripts npm e checagem básica por atualização de branch. Baixa. Aceite: checkout limpo executa suite e typecheck, falha retorna código distinto de zero e log identifica caso. |
+| F09 · P3 · Custo de manutenção de fixtures e recortes | [R:16](../../tests/regression.cjs#L16), [R:1153](../../tests/regression.cjs#L1153), [S:59](../../tests/skip.cjs#L59). | Mudança estrutural quebra testes sem alterar resultado, ou recorte fica verde com evento desconectado. | Evolução incremental por área, nomes explícitos, fixtures pequenas e render real para fluxos escolhidos. Média. Aceite: remover dependência de offsets de texto nos casos migrados e preservar detecção das regressões confirmadas. |
+
+Não foi confirmado um achado P0 nesta etapa. A possibilidade de regressão grave em atualização e recuperação nativa justifica P1. A evidência atual é uma lacuna de garantia, sem reprodução de perda concreta de dados no binário.
+
+## Estratégia e ordem de implementação
+
+1. **P1 · F01 e F03.** Executar primeiro o roteiro de atualização e primeira abertura em APK e incluir os casos de restauração e sequência na suíte Node. Priorizar fixtures a partir das versões realmente distribuídas, com histórico, ficha sem objetivo e sessão com descanso. Validar preservação com reabertura e checks de integridade.
+2. **P1 · F02.** Introduzir Jest/RNTL em poucos casos de interface. Manter a suíte SQLite, pois os testes de tela com stubs protegem um contrato diferente. Usar erros sintéticos determinísticos para os caminhos de retry.
+3. **P2 · F08.** Adotar `npm test` chamando os dois arquivos explicitamente e comando de regressão por filtro com IDs estáveis. Para GitHub, se o remoto e o fluxo permitirem, uma única job de Node fixado, `npm ci`, teste e typecheck por pull request/branch principal. Usar lockfile para cache e registrar TAP em falhas, sem retries que disfarcem instabilidade. Export Android/iOS antes de publicar e checklist de build instalado nas mudanças que afetam dados e treino.
+4. **P2 · F04, F05, F06 e F07.** Testar instrumentação antes de adicionar comando de cobertura como critério. Usar exigências por fluxo crítico e baselines verificáveis. Acrescentar tabela de entradas numéricas e um piloto Maestro em Android. Tratar medições de desempenho como comparação controlada, deixando limites temporais fora da job rápida até haver estabilidade suficiente.
+5. **P3 · F09.** Melhorar nomes e organização ao tocar cada área. Considerar lint depois das verificações básicas se houver regra de higiene concreta que o typecheck e a suíte não capturem.
+
+Critérios mínimos proporcionais: suíte e tipagem verdes no ambiente fixado, export verde antes da publicação, regra crítica alterada com oráculo de dados persistidos e aceite em aparelho para migração, offline, descanso, foco e escala quando afetados. Este relatório não configura automação.
+
+## Limitações e parecer final
+
+A auditoria mede execução no Windows com dados sintéticos. Os timings não extrapolam para aparelhos. O export é evidência de empacotamento. As versões documentadas das ferramentas de UI/E2E ainda exigem prova de resolução de peers ou de execução, conforme a ferramenta escolhida. Não houve ensaio de TalkBack/VoiceOver, de instalação e atualização nativas ou de morte do processo no meio de uma escrita. Os ensaios controlados avaliam casos pontuais, sem estimar uma taxa geral de detecção.
+
+**Aprovado com ressalvas para a camada automatizada de domínio e SQLite de desktop.** Os testes existentes devem permanecer como base da regressão. O aceite de atualização e retomada offline em build instalado, a proteção de restauração/nomes e o contrato de registro e recuperação na interface são as próximas prioridades.
