@@ -449,6 +449,43 @@ test('D01 páginas, calendário e período preservam a ordem e o contexto dos re
   assert.deepEqual(reports.map(entry => entry.records.length), [0, 1]);
 });
 
+test('D01/D10 histórico paginado mantém empates e um filtro sobreposto após cancelamento', async t => {
+  const { api, f } = await setup(t);
+  const now = Date.now();
+  const size = api.historyPageSize;
+  for (let i = 0; i < 2 * size + 1; i++) {
+    t.mock.timers.setTime(now + (i % 3) * 1000);
+    const session = await api.startWorkout(1);
+    if (i % 10 === 0) {
+      await api.setExerciseSkipped(session.id, 0, true);
+    } else {
+      await api.saveSet(session.id, session.sets[0].id, input(String(i)), true);
+    }
+    await api.finishWorkout(session.id, 'partial');
+  }
+  await api.archivePlan(1);
+  const index = await api.listHistoryIndex();
+  const expected = [...index].sort((a, b) => b.endedAt - a.endedAt || b.id - a.id);
+  assert.equal(index.length, 2 * size + 1);
+  assert.deepEqual(index, expected);
+  assert.equal(new Set(index.map(row => row.id)).size, index.length);
+  const ids = index.map(row => row.id);
+  const first = await api.loadHistoryPage(ids.slice(0, size));
+  const controller = new AbortController();
+  const obsolete = api.loadHistoryPage(ids.slice(size, 2 * size), controller.signal);
+  controller.abort();
+  const filtered = index.filter(row => row.planId === 1 && row.endedAt >= now + 1000 && row.endedAt < now + 2000);
+  const next = api.loadHistoryPage(filtered.map(row => row.id));
+  await assert.rejects(obsolete, /cancelada/i);
+  assert.deepEqual((await next).map(row => row.id), filtered.map(row => row.id));
+  const second = await api.loadHistoryPage(ids.slice(size, 2 * size));
+  const last = await api.loadHistoryPage(ids.slice(2 * size));
+  const full = await api.listHistory();
+  assert.deepEqual([...first, ...second, ...last], full.map(({ previous, increases, ...entry }) => entry));
+  assert.deepEqual([...first, ...second, ...last].map(row => row.id), ids);
+  f.check();
+});
+
 test('D05 carga inicial recupera a sessão e adia métricas e fichas arquivadas', async t => {
   const { api, f } = await setup(t);
   await api.savePlan(undefined, plan('Arquivada', [single(3)]));
@@ -539,6 +576,35 @@ test('D09 rascunho conserva a última versão e aguarda a confirmação antes de
   assert.equal((await api.loadPlanDraft('new:test')).name, 'última');
   await api.discardPlanDraft('new:test');
   assert.equal(await api.loadPlanDraft('new:test'), undefined);
+});
+
+test('D09/A02 rascunho mais recente e rollback preservam o texto após reabrir', async t => {
+  let { api, f } = await setup(t);
+  const scope = 'plan:1';
+  const draft = value => plan('A', [single(1, { guidance: value })]);
+  const writes = new DraftWrites();
+  let loseConfirmation = true;
+  let rejectCommit = false;
+  api = f.open({
+    beforeCommit() { if (rejectCommit) throw Error('rascunho revertido'); },
+    afterCommit() {
+      if (loseConfirmation) {
+        loseConfirmation = false;
+        throw Error('confirmação perdida');
+      }
+    },
+  });
+  const submit = value => writes.submit(() => api.savePlanDraft(scope, { draft: draft(value) }));
+  const completed = submit('primeira');
+  void submit('intermediária');
+  void submit('  última\nlinha em edição  ');
+  assert.equal(await completed, true);
+  rejectCommit = true;
+  assert.equal(await submit('alteração revertida'), false);
+  api = f.open();
+  assert.deepEqual(await api.loadPlanDraft(scope), draft('  última\nlinha em edição  '));
+  assert.equal((await api.loadWorkout()).plans[0].name, 'A');
+  f.check();
 });
 
 test('D10 cancelamento de leitura enfileirada nem abre o banco e libera a próxima operação', async t => {
