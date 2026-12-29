@@ -6,7 +6,13 @@
   "scripts": {
     "start": "expo start --go",
     "typecheck": "tsc --noEmit",
-    "test:ui": "jest --runInBand"
+    "test:node": "node --test tests/skip.cjs tests/regression.cjs",
+    "test:ui": "jest --runInBand",
+    "test:regression": "npm run test:node",
+    "test": "npm run test:node && npm run test:ui",
+    "check": "npm run typecheck && npm test",
+    "check:export": "node node_modules/expo/bin/cli export --platform all --output-dir .expo-export",
+    "check:release": "npm run check && npm run check:export"
   },
   "dependencies": {
     "@expo-google-fonts/inter": "^0.4.2",

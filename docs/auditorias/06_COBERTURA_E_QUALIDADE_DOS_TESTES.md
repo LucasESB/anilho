@@ -343,3 +343,59 @@ As fixtures cobrem transferência, renomeação, exclusão, desvínculo, reutili
 | `npx expo export --platform all --output-dir .expo-export` | Bundles Android e iOS gerados. |
 
 O risco residual está nos bancos que já receberam IDs retroativos pela versão publicada. Esses IDs podem continuar influenciando a sequência, pois o banco não permite distingui-los com segurança dos vínculos legítimos. A homologação nativa do F01 segue pendente para instalação limpa e upgrade com dados sintéticos em modo avião, incluindo sessão ativa com descanso, encerramento do processo, reabertura e conferência da sugestão por objetivo. [Decisão e diagnóstico B04](02_BANCO_DE_DADOS.md#b04--p1--confirmado--sequência-retroativa-atribuída-ao-objetivo-errado) · [Roteiro nativo F01](06_01_F01_PERSISTENCIA_NATIVA.md)
+
+## Acompanhamento F08 · Automação das verificações de qualidade
+
+O `package.json` oferecia `start`, `typecheck` e `test:ui`. A verificação de tipos usa o `tsconfig.json` do Expo com `strict`. O lockfile v3 já contém todas as dependências necessárias. O Node 22.21.0 atende ao mínimo do projeto e às faixas das dependências Expo e React Native. Os dois arquivos `.cjs` usam o Node Test Runner e `node:sqlite`. `tests/sqlite.cjs` adapta as chamadas de persistência para a suíte. O Jest usa o preset `jest-expo` e seleciona apenas `tests/ui/**/*.test.tsx`. Assim, cada executor roda seus próprios casos.
+
+`origin/HEAD` aponta para `origin/main`. O repositório ainda não tinha workflow versionado. O perfil EAS `preview` atende ao build interno e segue como um fluxo separado. A regra `.expo-export*/` do `.gitignore` já cobre o diretório de saída, e `.cache/` cobre os arquivos temporários usados na validação.
+
+| Comando | Responsabilidade |
+| --- | --- |
+| `npm run typecheck` | Verifica tipos com `tsc --noEmit`. |
+| `npm run test:node` | Executa `node --test tests/skip.cjs tests/regression.cjs`. |
+| `npm run test:ui` | Executa o Jest em série com `--runInBand`. |
+| `npm run test:regression` | Executa a suíte Node inteira, incluindo casos sem identificador nos dois arquivos. |
+| `npm test` | Executa Node e Jest uma vez cada. |
+| `npm run check` | Executa typecheck seguido de `npm test`. |
+| `npm run check:export` | Chama o CLI do Expo instalado no projeto e exporta Android e iOS em `.expo-export`. |
+| `npm run check:release` | Executa `check` seguido de `check:export`. |
+
+Para restringir a suíte Node, passe o identificador no filtro nativo antes dos arquivos. Para F02, selecione os dois arquivos do piloto pelo nome.
+
+```sh
+node --test --test-name-pattern=A02 tests/skip.cjs tests/regression.cjs
+node --test --test-name-pattern=A03 tests/skip.cjs tests/regression.cjs
+node --test --test-name-pattern=B04 tests/skip.cjs tests/regression.cjs
+node --test --test-name-pattern=F01 tests/skip.cjs tests/regression.cjs
+node --test --test-name-pattern=F03 tests/skip.cjs tests/regression.cjs
+npm run test:ui -- workout-registration workout-recovery
+```
+
+Os recortes passaram com 10 casos A02, 7 A03, 2 B04, 2 F01, 20 F03 e 11 de interface no F02. A contagem dos recortes Node considera os nomes dos casos, pois o relatório também pode listar um arquivo sem correspondências como subteste. Um mesmo caso pode pertencer a mais de um recorte.
+
+O workflow [Qualidade](../../.github/workflows/quality.yml) tem um job em `ubuntu-latest` com limite de 15 minutos. Usa `actions/checkout@v7.0.1` e `actions/setup-node@v7.2.0`, fixa o Node em 22.21.0, usa o hash do lockfile no cache do npm e instala com `npm ci`. A permissão é `contents: read`, com persistência das credenciais de checkout desativada. O cancelamento agrupa execuções pelo workflow, evento e referência. PRs destinados a `main` e pushes para `main` executam `check`. No disparo manual, a opção `release` executa `check:release` e inclui a exportação. [Sintaxe oficial do GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) · [Checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1) · [Setup Node v7.2.0](https://github.com/actions/setup-node/releases/tag/v7.2.0)
+
+### Validação local
+
+Windows, Node 22.21.0 e npm 11.6.2, com as dependências já instaladas. Tempos de parede, em segundos.
+
+| Execução | Node | Jest | Tempo | Resultado |
+| --- | ---: | ---: | ---: | --- |
+| `npm run test:node` | 130 | — | 10,77 s | Código 0 |
+| `npm run test:ui` | — | 11 | 16,81 s | Código 0 |
+| `npm run test:regression` | 130 | — | 10,08 s | Código 0 |
+| `npm test` | 130 | 11 | 17,71 s | Código 0 |
+| `npm run check` | 130 | 11 | 22,49 s | Tipos e testes passaram |
+| `npm run check:export` | — | — | 25,24 s | Exportação passou |
+| `npm run check:release` | 130 | 11 | 40,01 s | Tipos, testes e exportação passaram |
+
+Os testes, fixtures, configuração Jest e lockfile foram preservados. Os comandos compostos chamam cada suíte uma vez, e o Expo gerou um bundle Hermes para cada plataforma. Em um manifesto temporário, cada etapa do `check:release` foi substituída individualmente por um comando que saía com código 23. O comando composto retornou 23 em todos os cenários e nenhuma etapa subsequente rodou. O YAML foi carregado pelo `js-yaml` já instalado e verificado localmente quanto a gatilhos, permissões, job, timeout e comandos.
+
+### Primeira execução no GitHub
+
+1. Após o push, abra **Actions → Qualidade**. Para um push direto em `main`, selecione a execução pelo SHA. Se a mudança estiver em uma branch, abra um PR para `main` e acompanhe pela aba **Checks** do PR.
+2. Abra o job `quality`. Confira a versão do Node, a execução de `npm ci` e o resultado de `npm run check`, com 130 casos Node e 11 de interface para esta revisão. A primeira execução pode preencher o cache.
+3. Quando o workflow estiver em `main`, use **Run workflow** e marque a opção de exportação. Confira `npm run check:release` e os dois bundles nos logs.
+
+**Parecer.** F08 implementado e validado localmente no Windows. A primeira execução no GitHub ainda precisa confirmar a instalação limpa, o cache, os gatilhos e a execução em Ubuntu. A exportação valida os bundles JavaScript. Os fluxos que dependem do dispositivo continuam sujeitos à validação em build instalado.

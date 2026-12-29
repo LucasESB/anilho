@@ -32,8 +32,9 @@ A instalação e todos os passos do roteiro dependem de um aparelho com o build 
 
 ```sh
 npm ci
-npm run typecheck
-npx expo export --platform all --output-dir .expo-export
+npm run check
 ```
 
-A exportação verifica o empacotamento dos bundles. Para desenvolver com o Expo Go compatível com o SDK 58, use `npm start` e escaneie o QR code com o celular na mesma rede. [Guia do Expo Go](https://docs.expo.dev/get-started/start-developing/)
+`npm run check` verifica os tipos e roda os testes Node e Jest. Antes de publicar, rode `npm run check:release` para verificar também o empacotamento dos bundles de Android e iOS. Consulte os comandos de teste isolado e os filtros no [AGENTS.md](AGENTS.md#comandos-na-raiz).
+
+Para desenvolver com o Expo Go compatível com o SDK 58, use `npm start` e escaneie o QR code com o celular na mesma rede. [Guia do Expo Go](https://docs.expo.dev/get-started/start-developing/)

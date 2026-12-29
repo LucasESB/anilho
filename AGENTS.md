@@ -97,9 +97,12 @@
 
 - `npm ci` instala as dependências do lockfile. `npm start` abre o servidor Expo para uso com o Expo Go.
 - Use Node.js 22.21 ou mais recente e Expo Go compatível com o SDK 58 para desenvolvimento em aparelho.
-- `npm run typecheck` verifica os tipos. `npx expo export --platform all --output-dir .expo-export` verifica o empacotamento para Android e iOS.
-- `npm run test:ui` executa o piloto Jest em `tests/ui/**/*.test.tsx`. Para investigar recursos que impedem a saída, use `npm run test:ui -- --detectOpenHandles`.
-- `node --test tests/skip.cjs tests/regression.cjs` executa a suíte existente, incluindo o SQLite do Node.
+- `npm run typecheck` verifica os tipos. `npm run test:node` executa `tests/skip.cjs` e `tests/regression.cjs`, incluindo o SQLite do Node. `npm run test:regression` roda a mesma suíte, pois há regressões nos dois arquivos.
+- `npm run test:ui` executa o Jest em `tests/ui/**/*.test.tsx`. Use `npm run test:ui -- --detectOpenHandles` para investigar recursos que impedem a saída.
+- Durante o desenvolvimento, restrinja o escopo com `node --test --test-name-pattern=A02 tests/skip.cjs tests/regression.cjs` (troque o ID conforme o caso) ou `npm run test:ui -- workout-recovery` para o arquivo de recuperação do F02.
+- `npm test` executa Node e Jest. Rode `npm run check` após alterações relevantes de código ou testes para verificar também os tipos.
+- `npm run check:export` exporta os bundles de Android e iOS para `.expo-export`. Rode `npm run check:release` antes de publicar e após mudanças que afetem o empacotamento. Esse comando executa `check` seguido de `check:export`.
+- Preserve os testes de domínio e de interface. Ao corrigir um defeito, adicione um teste de regressão quando houver infraestrutura adequada. Não enfraqueça testes para fazê-los passar. Informe falhas e validações não executadas e mantenha os testes em aparelho para comportamentos nativos.
 
 ## Testes de interface
 

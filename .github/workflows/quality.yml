@@ -1,0 +1,39 @@
+name: Qualidade
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Incluir exportação para Android e iOS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22.21.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - if: ${{ !inputs.release }}
+        run: npm run check
+      - if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+        run: npm run check:release
