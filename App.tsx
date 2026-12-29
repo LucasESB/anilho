@@ -1587,6 +1587,8 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
     return matches?.filter(item => !shown.has(item.id));
   }, [matches, recentItems]);
   const selectedOrder = useMemo(() => new Map(selected.map((item, index) => [item.id, index])), [selected]);
+  const historyOrigin = useRef<number | undefined>(undefined);
+  const historyButtons = useRef(new Map<number, ComponentRef<typeof View>>());
   function exerciseRow(item: LibraryExercise) {
     const order = selectedOrder.get(item.id);
     const checked = order !== undefined;
@@ -1603,32 +1605,47 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
         {item.muscleGroup && <Copy>{MUSCLE_GROUPS[item.muscleGroup]}</Copy>}
       </Touch>
       <Button iconOnly compact icon={replacing ? ChartColumn : Ellipsis}
+        ref={replacing ? node => {
+          if (node) historyButtons.current.set(item.id, node);
+          else historyButtons.current.delete(item.id);
+        } : undefined}
         label={(replacing ? 'Consultar histórico de ' : 'Opções de ') + item.name}
         onPress={() => {
           Keyboard.dismiss();
-          if (replacing) setHistoryExercise(item);
-          else showExerciseOptions(item);
+          if (replacing) {
+            historyOrigin.current = item.id;
+            setHistoryExercise(item);
+          } else showExerciseOptions(item);
         }} />
     </View>;
   }
 
   const heading = useRef<ComponentRef<typeof Text>>(null);
+  const libraryHeading = useRef<ComponentRef<typeof Text>>(null);
   const [shown, setShown] = useState(false);
   const closing = useContext(ClosingWorkoutPanel);
   const page = historyExercise ? 'history' : form ? 'form' : 'library';
-  useTransitionFocus(shown && !closing ? () => heading.current : null, [shown, page, !!closing]);
+  useTransitionFocus(shown && !closing ? () => {
+    const origin = historyOrigin.current;
+    return page === 'library' && origin !== undefined
+      ? historyButtons.current.get(origin) ?? libraryHeading.current
+      : page === 'history' ? heading.current : libraryHeading.current;
+  } : null, [shown, page, !!closing]);
+  const covered = !!(replacing && historyExercise);
   return <Panel animationType="slide" onRequestClose={close} onShow={() => setShown(true)}>
     <SafeAreaView accessibilityViewIsModal style={styles.safe}>
-      {historyExercise ? <ExerciseHistory key={historyExercise.id} exercise={historyExercise} onBack={close} headingRef={heading} /> :
-      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      {(!historyExercise || covered) && <KeyboardAvoidingView style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        pointerEvents={covered ? 'none' : 'auto'} accessibilityElementsHidden={covered}
+        importantForAccessibility={covered ? 'no-hide-descendants' : 'auto'}>
         <View style={styles.activeHeader}>
           <Button iconOnly compact label={form ? 'Voltar à biblioteca' : replacing ? 'Cancelar substituição' : 'Voltar'} icon={ArrowLeft} onPress={close} />
-          <Heading ref={heading} style={[styles.sectionTitle, styles.flex]}>
+          <Heading ref={libraryHeading} style={[styles.sectionTitle, styles.flex]}>
             {form ? (form.id === undefined ? 'Cadastrar exercício' : 'Definir grupo muscular')
               : replacing ? 'Substituir exercício' : 'Biblioteca de exercícios'}
           </Heading>
         </View>
-        <FlatList style={styles.flex} contentContainerStyle={styles.home} keyboardShouldPersistTaps="handled"
+        <FlatList style={styles.flex} scrollEnabled={!covered} contentContainerStyle={styles.home} keyboardShouldPersistTaps="handled"
           data={form ? [] : results} keyExtractor={item => String(item.id)}
           renderItem={({ item }) => exerciseRow(item)} ListHeaderComponent={<View style={styles.group}>
           {form ? <>
@@ -1703,6 +1720,9 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
             onPress={() => { Keyboard.dismiss(); onSelect(selected); }} />
         </View>}
       </KeyboardAvoidingView>}
+      {historyExercise && <View style={[StyleSheet.absoluteFill, styles.historyDetail]}>
+        <ExerciseHistory key={historyExercise.id} exercise={historyExercise} onBack={close} headingRef={heading} />
+      </View>}
     </SafeAreaView>
   </Panel>;
 }
