@@ -656,3 +656,114 @@ Uma rodada extra de `npm test` e `npm run coverage` mediu o pico de memória res
 Os caminhos de fontes e diretórios temporários usam APIs do Node e seguem o separador da plataforma. O JSON registra caminhos absolutos locais e o LCOV usa caminhos relativos com o separador do sistema. A validação foi feita no Windows. O WSL devolveu acesso negado e o serviço Docker Linux estava indisponível neste ambiente. A geração em Linux continua sem verificação local. As asserções de mapeamento devem ser repetidas ao mudar o Node, o TypeScript ou o preset Expo.
 
 O F04 pode ser encerrado quanto à atribuição e à reprodução da cobertura das fontes TS/TSX. Recortes textuais seguem como evidência específica dos cenários, sem atribuição aos arquivos inteiros. A cobertura das verificações nativas em aparelho pertence ao F01 e às validações funcionais. A expansão dos cenários com baixa proteção pode seguir a priorização acima.
+
+## Acompanhamento F06 · Acessibilidade e retorno entre telas
+
+### Diagnóstico
+
+A linha de base F04 desta rodada tem 15 testes Jest. O App real já era exercitado no registro tradicional,
+na edição de carga e repetições, nos toques concorrentes, nas falhas e na remontagem com uma série persistida.
+A suíte Node verifica paginação e filtros no SQLite (D01/D10), navegação entre pendências e circuitos (C03),
+relógio e suspensão (D08/C06/E10), além de foco cancelável e decisões de destino do treino (RE02).
+A cobertura Jest tinha 0% das funções de revisão e ordenação. Seletor de substituição, retorno do detalhe de
+histórico e controles do cronômetro recebiam pouca ou nenhuma execução pelas telas reais.
+[Validação RE01 e RE02](05_01_VALIDACAO_USABILIDADE.md) · [Validação RE03 e RE04](05_02_VALIDACAO_RE03_RE04.md)
+
+| Correção | Proteção anterior e lacuna | Evidência acrescentada |
+| --- | --- | --- |
+| RE01 · Comparação da ficha | O Node comparava a referência, alterações selecionadas e metas. A volta do detalhe ainda carecia de regressão no App. | A revisão real permanece com checkbox marcado, meta editada e comparação resultante após abrir e fechar o detalhe. |
+| RE02 · Foco e transições | O Node exercitava pedidos canceláveis e a coordenação do treino. O F02 cobria recuperação e bloqueio de escritas na interface. | Destinos por identidade do elemento para painéis, observação, ordenação, registro, pausa e resumo. Estados acessíveis do registro pendente e da etapa do método. |
+| RE03 · Identificação, teclado e área útil | Testes de registro conferiam série e campos. Escala, nome longo, etapa e teclado tinham lacunas. | Nome completo no CTA, etapa de rest-pause, descanso oculto durante a edição, CTA disponível e cronômetro expandido com largura e escala simuladas. |
+| RE04 · Contexto na volta | Os testes de domínio verificavam dados e páginas. Faltavam a travessia entre as telas e a verificação do alvo de retorno. | Pesquisa, filtro muscular, candidatos semelhantes, retorno pela interface e callback do Android. Treinos com filtros por período, objetivo e ficha, segunda página consultada e detalhe com lista oculta. Alvos alternativos sob simulação de referência indisponível. |
+
+### Escopo da regressão
+
+- [navigation-accessibility.test.tsx](../../tests/ui/navigation-accessibility.test.tsx) usa App, Operations,
+  seletor, histórico, treino ativo, ReorderList e PlanReview reais. Usa dados de armazenamento da fixture,
+  entrega eventos de Modal e teclado no limite nativo do Jest e verifica identidade das referências recebidas no pedido de foco.
+  Exercita também o cancelamento de um pedido atrasado, o estado ocupado do CTA e a retomada do registro após falha sintética.
+- [rest-accessibility.test.tsx](../../tests/ui/rest-accessibility.test.tsx) usa RestTimer e RestCountdown reais
+  com relógio controlado, em 320 × 568, escalas 1 e 2. Confere pausa, vencimento, valor falado, abertura,
+  nova pausa curta, comandos e cancelamento dos temporizadores. A suíte do App confere anúncio único ao vencer a pausa.
+- [workout-fixture.tsx](../../tests/ui/workout-fixture.tsx) estende a fixture F02 com retornos locais, configuração da sessão
+  e desmontagem aguardada. Os testes de integração SQLite permanecem na suíte Node.
+
+O retorno do seletor conserva busca, filtro e candidato no React. O histórico conserva também a janela lógica de páginas
+e o cache de relatórios. A simulação de referência indisponível exercita o destino alternativo, enquanto o deslocamento
+visual, a remoção de linhas durante a virtualização, o foco entregue e a ordem de fala dependem do aparelho.
+Os testes distinguem ocultação para tecnologias assistivas e bloqueio de acionamento no histórico.
+No seletor, os controles existentes para sair da consulta são a seta e Voltar do sistema. O X é exercitado no painel
+de observação. A simulação de teclado verifica os ramos renderizados, sem medir altura útil ou interseções com os controles.
+
+### Checklist de homologação nativa
+
+Repetir cada linha em Android com TalkBack e em iOS com VoiceOver. Registrar modelo, versão do sistema, versão do
+leitor, build, escala e tamanho da tela em cada evidência. Repetir a matriz com configuração padrão e, nos cenários
+de ergonomia e listas, com a maior fonte oferecida pelo sistema em aparelho compacto. No Android, testar gesto e
+botão Voltar quando disponíveis. No iOS, usar os controles de retorno da interface e testar o gesto do leitor quando
+suportado pelo painel.
+
+| Cenário | Pré-condições | Passos | Resultado esperado | Evidência | Android / iOS |
+| --- | --- | --- | --- | --- | --- |
+| Seletor e candidatos semelhantes | Sessão com exercício elegível e biblioteca extensa com nomes próximos | Buscar, filtrar, rolar para além da primeira janela, abrir histórico de um candidato e voltar. Reabrir, voltar rapidamente e cancelar a troca | Busca, filtro, linha e posição se mantêm. O leitor retoma o botão do mesmo candidato. Ao fechar o seletor, alcança novamente o menu do exercício | Gravação de tela e leitura audível do candidato antes e após cada retorno | Pendente / Pendente |
+| Histórico paginado | Mais de 30 sessões do mesmo filtro, com nomes semelhantes e datas distintas | Selecionar período, objetivo e ficha, carregar mais, rolar, abrir detalhe e voltar. Repetir com mudança de dimensões enquanto o detalhe estiver aberto | Lista, página e filtros conservados. Sob o detalhe a lista não responde a toque nem à navegação assistiva. Na volta a entrada volta a ser alcançável. Se a linha estiver desmontada, o título é o destino alternativo | Gravação com primeira linha visível, identificador da sessão e fala do leitor. Registrar se a linha realmente ficou indisponível | Pendente / Pendente |
+| Fonte máxima e teclado | Tela compacta, exercício de nome longo e pausa curta seguida de etapa com carga e repetições | Comparar escala padrão e máxima. Expandir descanso. Abrir teclado da carga, ir para repetições e fechar. Registrar e acionar Desfazer dentro do prazo | Identificação completa, etapa, campos, registro e desfazer alcançáveis. Descanso e feedback do registro voltam após fechar o teclado | Vídeo com toque, cursor, nomes completos, tempo disponível para desfazer e eventual sobreposição | Pendente / Pendente |
+| Descanso e registro consecutivo | Duas séries tradicionais e próxima ocorrência com rest-pause | Registrar ambas, ajustar, pausar e retomar um descanso. Deixar outro vencer naturalmente, depois pular uma pausa curta e registrar o bloco adicional | Tempo legível e falado ao consultar, 00:00 no vencimento, anúncio único por transição, ordem de leitura compreensível e próxima ação disponível | Gravação com áudio, duas séries salvas e sequência de anúncios | Pendente / Pendente |
+| Painéis e revisão da ficha | Exercício com observação e alteração revisável no resumo | Abrir observação, fechar e reabrir rapidamente. Cancelar ordenação. No resumo marcar alteração, editar meta, consultar detalhes e voltar | Foco chega a um destino válido após cada transição, conteúdo coberto fica fora do leitor e revisão conserva seleção e texto | Vídeo com áudio, retorno ao acionador e seleção/meta antes e depois | Pendente / Pendente |
+| Pulados, falha e retorno | Múltiplos exercícios, com uma pendência e um exercício pulado. Build de teste com falha controlada se disponível | Revisar os pulados antes de finalizar. Nos cenários de falha, interromper uma gravação de teste e voltar à ação depois da recuperação | Revisão mostra o pulado e as pendências. Após falha, valores e contexto disponíveis para continuar, sem registro duplicado | Gravação com aviso, foco, fluxo de revisão e histórico final. Indicar qual falha foi injetada | Pendente / Pendente |
+| Encerramento e modo avião | Build instalado, sessão criada localmente, descanso em curso e ao menos uma série salva | Ativar modo avião, encerrar o processo, reabrir, retomar e registrar a próxima série. Finalizar e conferir o histórico | Dados locais recuperados, prazo do descanso respeitado e uma conclusão por acionamento confirmado | Vídeo do modo avião e da reabertura mais histórico com contagem e valores | Pendente / Pendente |
+
+### Verificações e estabilidade
+
+Validação local em Windows com Node 22.21.0 e npm 11.6.2. Foram acrescentados 12 casos Jest, incluindo as
+variações parametrizadas. Os 15 casos anteriores continuam na suíte.
+
+| Comando | Resultado |
+| --- | --- |
+| `npm run test:ui` · rodada 1 | 27 passaram em 4 suítes, 23,03 s no Jest |
+| `npm run test:ui` · rodada 2 | 27 passaram em 4 suítes, 11,90 s no Jest |
+| `npm run test:ui -- --detectOpenHandles` · rodada 3 | 27 passaram em 4 suítes, 26,41 s no Jest, sem indicação de recursos abertos |
+| `npm run check` | TypeScript, 138 casos Node e 27 Jest passaram |
+| `npm run coverage:ui` | 27 passaram. Relatórios HTML, JSON e LCOV gerados pelo F04 |
+| `npm run check:release` | TypeScript, 138 casos Node, 27 Jest e exportação dos bundles Hermes de Android e iOS passaram |
+
+As três rodadas finais de interface terminaram sem timeout, avisos relevantes do React ou interferência observada
+entre casos. Durante a preparação, a primeira abertura fria do seletor excedeu o prazo do corpo do teste.
+A montagem e a abertura inicial passaram para o gancho de preparação, com o orçamento de 15 s já usado na
+fixture F02. O prazo padrão de 5 s de cada caso, o preset Jest e os scripts do F08 permanecem os do projeto.
+A suíte Node emitiu o aviso de API SQLite experimental e o Metro emitiu avisos de configuração de cor
+do terminal. Ambos terminaram normalmente.
+
+### Cobertura Jest antes e depois
+
+Percentuais do mesmo conjunto de fontes TS/TSX, extraídos do JSON Istanbul gerado por `npm run coverage:ui`
+antes da inclusão dos testes e ao final. Ramos representam os resultados instrumentados das condições.
+
+| Fonte | Linhas | Funções | Ramos |
+| --- | ---: | ---: | ---: |
+| Total | 19,35% → 36,94% | 12,02% → 29,00% | 17,39% → 35,16% |
+| App.tsx | 28,57% → 47,43% | 13,65% → 30,67% | 25,18% → 44,56% |
+| src/ui.tsx | 73,25% → 87,20% | 60,46% → 74,41% | 58,62% → 75,86% |
+| src/RestTimer.tsx | 21,87% → 93,75% | 21,42% → 78,57% | 6,15% → 90,76% |
+| src/ReorderList.tsx | 1,26% → 40,50% | 0% → 32,00% | 0% → 33,33% |
+| src/PlanReview.tsx | 1,51% → 75,75% | 0% → 62,06% | 0% → 53,46% |
+| src/operations.ts | 86,11% → 91,66% | 50,00% → 75,00% | 62,50% → 66,66% |
+
+O JSON confirma a primeira execução no Jest dos corpos de WorkoutHistory, ExercisePicker, ExerciseHistory
+e LibrarySheet. O ganho de ramos em RestTimer inclui tempo correndo e pausado, descanso comum e pausa curta,
+compactação, expansão e intervalo concluído. Os controles de ajuste de ±15 s e a gravação do descanso ficam
+fora dos cenários novos. Em ReorderList os casos exercitam comandos acessíveis de posição e cancelamento.
+Arrastar e salvar continuam fora desse recorte. Em PlanReview a cobertura vem da seleção, edição e prévia
+reaberta. A aplicação e seus conflitos continuam protegidos pela suíte de domínio. Para Operations, o ganho
+inclui leituras novas e finalização pela rota real do App, com armazenamento simulado no Jest.
+
+### Riscos residuais e parecer
+
+Nenhum defeito novo foi reproduzido nos fluxos automatizados. A verificação do destino usa a identidade do
+elemento encaminhado ao React Native. A efetividade do foco em TalkBack e VoiceOver, a ordem da fala,
+a volta a uma linha virtualizada e a ergonomia com fonte máxima continuam sujeitas à homologação acima.
+A simulação de referência indisponível depende da representação de refs do preset React Native no Jest.
+Se o preset mudar, a verificação deve continuar comparando o alvo da solicitação a um elemento identificado pela interface.
+
+A etapa de ampliação automatizada do F06 está concluída. O aceite integrado continua pendente até a execução
+do checklist em Android e iOS e o registro das evidências de foco, rolagem e legibilidade.

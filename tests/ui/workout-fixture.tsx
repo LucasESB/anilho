@@ -20,9 +20,29 @@ jest.mock('../../src/storage', () => ({
   startWorkout: jest.fn(),
   loadPrevious: jest.fn(),
   saveSet: jest.fn(),
+  listLibraryExercises: jest.fn(),
+  listRecentLibraryExerciseIds: jest.fn(),
+  listExerciseHistory: jest.fn(),
+  listHistoryIndex: jest.fn(),
+  loadHistoryPage: jest.fn(),
+  loadHistoryDetail: jest.fn(),
+  loadHistoryEntry: jest.fn(),
+  finishWorkout: jest.fn(),
+  reviewPlan: jest.fn(),
 }));
 
 export const { loadWorkoutStart, loadWorkout, startWorkout, loadPrevious, saveSet } = jest.mocked(storage);
+export const navigationStorage = jest.mocked({
+  listLibraryExercises: storage.listLibraryExercises,
+  listRecentLibraryExerciseIds: storage.listRecentLibraryExerciseIds,
+  listExerciseHistory: storage.listExerciseHistory,
+  listHistoryIndex: storage.listHistoryIndex,
+  loadHistoryPage: storage.loadHistoryPage,
+  loadHistoryDetail: storage.loadHistoryDetail,
+  loadHistoryEntry: storage.loadHistoryEntry,
+  finishWorkout: storage.finishWorkout,
+  reviewPlan: storage.reviewPlan,
+});
 export const completionCalls = () => saveSet.mock.calls.filter(([, , , complete]) => complete);
 
 const timestamp = 1_800_000_000_000;
@@ -69,8 +89,14 @@ beforeEach(async () => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+  for (const mock of Object.values(navigationStorage)) mock.mockReset();
   for (const mock of [loadWorkoutStart, loadWorkout, startWorkout, loadPrevious, saveSet]) mock.mockReset();
 });
+
+export function seedActiveSession(update: (session: Session) => void) {
+  update(persisted);
+  return structuredClone(persisted);
+}
 
 // Store just the response fields needed by the UI. Conversion uses the same
 // production parser as saveSet in SQLite.
@@ -97,8 +123,12 @@ export async function openWorkout() {
 }
 
 export async function remountApp() {
-  await app.unmount();
+  await unmountApp();
   app = await render(<App />);
+}
+
+export async function unmountApp() {
+  await app.unmount();
 }
 
 export function action(series = 1) {
