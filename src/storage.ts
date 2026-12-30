@@ -1593,45 +1593,45 @@ async function readListReports(db: SQLiteDatabase, filter: string, args: number[
 }
 
 async function readScopedRecords(db: SQLiteDatabase, filter: string, args: number[]) {
-  // A date slice can contain nonconsecutive IDs. Seed each exercise with its
-  // best earlier mark, then include the intervening sessions before picking records.
+  // Record order follows session IDs. Each gap contributes only its best mark.
+  // Put that mark just before the next target so intervening workouts still count.
   const records = await db.getAllAsync<Mark>(`
-    WITH targets AS MATERIALIZED (
-      SELECT s.id AS sessionId, e.libraryId
-      ${completedTraditionalSets}
-        AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL AND e.libraryId IS NOT NULL ${filter}
-      GROUP BY s.id, e.libraryId
-    ), limits AS MATERIALIZED (
-      SELECT libraryId, MIN(sessionId) AS firstId, MAX(sessionId) AS lastId
-      FROM targets GROUP BY libraryId
-    ), baseline AS MATERIALIZED (
-      SELECT scope.libraryId, (
-        SELECT ss.id ${completedTraditionalSets}
-        AND e.libraryId = scope.libraryId AND s.endedAt IS NOT NULL AND e.sessionId < scope.firstId
-        AND ss.grams IS NOT NULL ORDER BY ss.grams DESC, ss.reps DESC LIMIT 1
-      ) AS setId FROM limits scope
-    ), ranked AS (
+    WITH ranked AS (
       SELECT s.id AS sessionId, s.endedAt, e.libraryId, e.name AS exerciseName, ss.grams, ss.reps,
         ROW_NUMBER() OVER (PARTITION BY s.id, e.libraryId ORDER BY ss.grams DESC, ss.reps DESC, ss.id) AS rank
-      FROM limits scope CROSS JOIN session_exercise e
-        ON e.libraryId = scope.libraryId AND e.sessionId BETWEEN scope.firstId AND scope.lastId
-      JOIN session s ON s.id = e.sessionId
-      JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
-      WHERE ${traditionalSetConditions} AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL
+      ${completedTraditionalSets}
+        AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL AND e.libraryId IS NOT NULL ${filter}
+    ), targets AS MATERIALIZED (
+      SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps,
+        LAG(sessionId) OVER (PARTITION BY libraryId ORDER BY sessionId) AS previousId
+      FROM ranked WHERE rank = 1
+    ), gaps AS MATERIALIZED (
+      SELECT target.sessionId, target.libraryId, (
+        SELECT ss.id
+        FROM session_exercise e
+        CROSS JOIN session s ON s.id = e.sessionId
+        CROSS JOIN session_set ss ON ss.sessionId = e.sessionId AND ss.exercise = e.position
+        WHERE ${traditionalSetConditions} AND s.endedAt IS NOT NULL AND ss.grams IS NOT NULL
+          AND e.libraryId = target.libraryId
+          AND e.sessionId >= COALESCE(target.previousId + 1, -9223372036854775808)
+          AND e.sessionId < target.sessionId
+        ORDER BY ss.grams DESC, ss.reps DESC LIMIT 1
+      ) AS setId FROM targets target
     ), marks AS (
-      SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps FROM ranked WHERE rank = 1
+      SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps, 0 AS gap FROM targets
       UNION ALL
-      SELECT 0, 0, b.libraryId, '', ss.grams, ss.reps FROM baseline b JOIN session_set ss ON ss.id = b.setId
+      SELECT g.sessionId, NULL, g.libraryId, NULL, ss.grams, ss.reps, 1
+      FROM gaps g JOIN session_set ss ON ss.id = g.setId
     ), past AS (
       SELECT marks.*,
-        MAX(grams) OVER (PARTITION BY libraryId ORDER BY sessionId ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS bestGrams,
-        MAX(reps) OVER (PARTITION BY libraryId, grams ORDER BY sessionId ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS bestReps
+        MAX(grams) OVER (PARTITION BY libraryId ORDER BY sessionId, gap DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS bestGrams,
+        MAX(reps) OVER (PARTITION BY libraryId, grams ORDER BY sessionId, gap DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS bestReps
       FROM marks
     )
-    SELECT p.sessionId, p.endedAt, p.libraryId, p.exerciseName, p.grams, p.reps
-    FROM past p JOIN targets t USING (sessionId, libraryId)
-    WHERE p.grams > p.bestGrams OR (p.grams = p.bestGrams AND p.reps > p.bestReps)
-    ORDER BY p.sessionId, p.libraryId`, ...args);
+    SELECT sessionId, endedAt, libraryId, exerciseName, grams, reps
+    FROM past
+    WHERE gap = 0 AND (grams > bestGrams OR (grams = bestGrams AND reps > bestReps))
+    ORDER BY sessionId, libraryId`, ...args);
   const bySession = new Map<number, Mark[]>();
   for (const mark of records) {
     const list = bySession.get(mark.sessionId) ?? [];

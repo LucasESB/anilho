@@ -898,3 +898,15 @@ A proteção automatizada e a reprodução local do F07 estão concluídas. A re
 continua pendente para o aceite integrado. O RD01 permanece aberto e reproduzível, com aproximadamente três vezes
 a latência de página e 168 vezes o volume elegível na janela nesta massa. O fluxo de CI existente executa as
 guardas como parte da suíte Node. A validação remota do GitHub Actions está pendente.
+
+## Acompanhamento RD01 · Janelas de recordes do Histórico
+
+O caso F07 de paginação agora executa as CTEs da própria consulta capturada pelo adaptador SQLite e mede as linhas em `ranked` e `marks` antes do filtro final. Na massa tradicional de cinco exercícios, exige que só as séries concluídas dos IDs pedidos entrem no ranqueamento e limita as entradas dos máximos acumulados a duas marcas por alvo. A implementação anterior falha nessa guarda quando os IDs são intercalados, embora retorne os mesmos cartões e use a mesma quantidade de chamadas. A métrica cobre cardinalidade real das janelas. Visitas a páginas do banco, passos da máquina SQLite e custo da busca nas lacunas ficam fora da contagem.
+
+Foi adicionado um teste de regressão com expectativas próprias para marcas de zero e nulas, empates de carga e de repetições, antecedentes fora da página e ordem de execução distinta da ordem por data. O teste também cobre uma ocorrência extra substituída, outra ocorrência do mesmo exercício efetivo e a exclusão de cadência, drop set, rest-pause e circuito. O caso F07 ampliado mantém a paridade completa com o relatório global em páginas, a ordem por data e ID, a sessão sem execução de ficha arquivada, o período estatístico e os limites de transferência. A lista de IDs vazia retorna sem consultar cartões.
+
+No cenário de 5.000 sessões intercaladas, o ranqueamento passou de 94.120 para 560 séries e os máximos acumulados passaram de 23.530 para 150 marcas. A mediana das três rodadas caiu de 617,29 para 209,02 ms, com duas chamadas e 57 linhas nas duas versões. Nas fases contígua e restaurada, o número de séries no ranqueamento ficou em 560. A análise do plano, as alternativas, a comparação da abertura e das estatísticas e o roteiro nativo estão registrados na auditoria integrada. O aceite de latência e cancelamento em build instalado segue pendente. [Acompanhamento RD01](04_01_REGRESSAO_DESEMPENHO.md#acompanhamento-rd01)
+
+`npm run test:performance` passou com 6 casos. `npm run check` aprovou TypeScript, 143 testes Node e 27 testes de interface. `npm run coverage:node` aprovou os 143 testes e gerou HTML, JSON e LCOV para 20 fontes. `storage.ts` teve 92,67% de linhas e 81,13% de ramos. Os contadores registraram 33 chamadas a `readScopedRecords`, 31 a `loadHistoryPage` e 12 a `loadStatistics`. Os contadores TypeScript mostram execução da lógica de leitura. A cardinalidade e a paridade verificadas no SQLite dão cobertura ao comportamento interno da consulta.
+
+`npm run check:release` repetiu a checagem e exportou os dois bundles Hermes, para Android e iOS, com entradas correspondentes em `.expo-export/metadata.json`.

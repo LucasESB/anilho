@@ -67,8 +67,7 @@ function interleaveHistory(db, count) {
   }
 }
 
-// Count eligible inputs to the ranking window on this traditional-only fixture.
-// This describes the data admitted by the current algorithm, not VM instructions or baseline work.
+// Count eligible inputs to the original RD01 ranking window on this traditional-only fixture.
 function rankingInputs(db, ids) {
   return db.prepare(`
     WITH bounds AS (
@@ -84,4 +83,14 @@ function rankingInputs(db, ids) {
   `).get(JSON.stringify(ids)).series;
 }
 
-module.exports = { seedHistory, extendHistory, interleaveHistory, rankingInputs, firstId };
+function recordWindowInputs(db, { sql, args }) {
+  // Run the same CTEs as the page query, measuring their cardinality before results are filtered.
+  const end = sql.lastIndexOf('\n    SELECT ');
+  if (end < 0) throw new Error('Projeção final da consulta de recordes indisponível');
+  return db.prepare(sql.slice(0, end) + `
+    SELECT (SELECT count(*) FROM ranked) AS rankedSeries,
+           (SELECT count(*) FROM marks) AS windowMarks
+  `).get(...args);
+}
+
+module.exports = { seedHistory, extendHistory, interleaveHistory, rankingInputs, recordWindowInputs, firstId };

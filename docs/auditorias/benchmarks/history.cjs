@@ -4,7 +4,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { storage } = require('../../../tests/sqlite.cjs');
-const { seedHistory, interleaveHistory, rankingInputs } = require('../../../tests/history-fixture.cjs');
+const { seedHistory, interleaveHistory, rankingInputs, recordWindowInputs } = require('../../../tests/history-fixture.cjs');
 const { environment, timing } = require('./metrics.cjs');
 
 const count = 5000;
@@ -18,10 +18,12 @@ async function main() {
     db = new DatabaseSync(path);
     let calls = 0;
     let rows = 0;
+    let recordQuery;
     const api = storage(db, { onQuery(query) {
       if (query.kind === 'read') {
         calls++;
         rows += query.rows.length;
+        if (query.sql.includes('), past AS (')) recordQuery = query;
       }
     } });
     await api.loadWorkoutStart();
@@ -58,10 +60,15 @@ async function main() {
       const ids = index.slice(0, api.historyPageSize).map(row => row.id);
       assert.equal(ids.length, 30);
       const page = await measure('loadHistoryPage', () => api.loadHistoryPage(ids));
+      const windowInputs = recordWindowInputs(db, recordQuery);
+      if (process.argv.includes('--explain')) {
+        const plan = db.prepare('EXPLAIN QUERY PLAN ' + recordQuery.sql);
+        console.log(JSON.stringify({ phase, recordPlan: plan.all(...recordQuery.args).map(row => row.detail) }));
+      }
       const detail = await measure('loadHistoryDetail', () => api.loadHistoryDetail(ids[0]));
       const candidates = rankingInputs(db, ids);
       console.log(JSON.stringify({ phase, pageSize: ids.length, minId: Math.min(...ids), maxId: Math.max(...ids),
-        rankingInputSeries: candidates }));
+        rankingInputSeries: candidates, ...windowInputs }));
 
       const full = await api.listHistory();
       assert.equal(index.length, count);

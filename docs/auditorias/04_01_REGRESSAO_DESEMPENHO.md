@@ -131,6 +131,70 @@ As 21 amostras de página intercalada ficaram entre 563,34 e 832,75 ms. As 42 am
 
 Esse cenário demonstra um custo residual de escala com dados fora de ordem, aplicável também a recortes de estatísticas que cruzam IDs muito distantes. Ele é distinto da oscilação entre rodadas com IDs contíguos. A suíte verificou a ordem dos cartões e a paridade dos recordes com IDs intercalados. O impacto em latência percebida e em outras operações que aguardam a fila SQLite segue pendente em aparelho.
 
+#### Acompanhamento RD01
+
+`listHistoryIndex` percorre `history_by_date` e consulta as séries por sessão para distinguir execução de sessão pulada. `loadHistoryPage` entrega os IDs a `readListReports`, que lê as métricas desse conjunto e, após verificar o cancelamento, consulta os recordes. Os cartões usam `endedAt DESC, id DESC`. Para recordes, C04 usa a ordem de execução por ID. Um ID anterior pode pertencer a outra página, a uma data posterior ou a um período excluído. A primeira marca estabelece a referência. A partir dela, ganhar exige mais carga ou, com carga igual, mais repetições.
+
+A consulta original agrupava os alvos por exercício efetivo e buscava a melhor marca antes do menor ID. Entre os extremos, ordenava as séries de todas as sessões para obter a melhor por sessão e exercício. Duas janelas mantinham os máximos anteriores por exercício e por exercício e carga. Só então um join descartava os resultados fora da página. O plano do SQLite usa a chave da sessão para os alvos, `session_exercise_by_library` e a chave de série por sessão e posição para os antecedentes, além de árvores temporárias para ordenar as janelas. Um único ID antigo deslocava a fronteira entre a busca do antecedente e o ranqueamento, levando dezenas de milhares de séries às ordenações.
+
+| Alternativa | Avaliação |
+| --- | --- |
+| Restringir tudo aos IDs solicitados | Reduz a leitura e preserva a transferência, mas produz recordes falsos quando uma sessão omitida tem marca igual ou superior. |
+| Testar existência e dominância para cada alvo, como no detalhe | Reutiliza a semântica D03/D04 e mantém uma chamada SQL, com possibilidade de encerrar a busca cedo. Para candidatos que melhoram continuamente, repete a busca no mesmo prefixo sem índice por marca. |
+| Agregar um intervalo por exercício ou por faixa contígua de IDs | Uma única melhor marca para a faixa perde a precedência de cada alvo. Faixas contíguas ajudam na massa com um único ID fora de ordem, mas muitos IDs dispersos recriam a necessidade de tratar lacunas. |
+| CTEs com lacunas disjuntas por exercício | Ranqueiam somente os alvos. Cada lacuna contribui com até uma marca em SQL, sem repetir a leitura de um prefixo. Mantêm duas chamadas por página e memória de ordenação das janelas proporcional ao recorte. |
+
+Uma rodada exploratória com as duas condições correlacionadas, `EXISTS` e `NOT EXISTS`, passou nas comparações de cartões do benchmark. Com duas chamadas e o mesmo número de linhas retornadas, as medianas foram 972,98 ms na fase contígua, 946,89 ms na intercalada e 938,69 ms na restaurada. O custo da varredura repetida aparece mesmo com entrada pequena no ranqueamento. A alternativa por lacunas mantém a busca em uma única consulta SQL e limita a sobreposição de leituras sem guardar estado adicional.
+
+A solução calcula a melhor série de cada alvo tradicional com o desempate original por ID da série. Usa `LAG` para localizar o alvo anterior do mesmo exercício e busca a melhor marca em cada lacuna pelo índice de biblioteca e ID da sessão. A primeira lacuna inclui todo o prefixo anterior. Lacunas vazias não contribuem. A melhor marca de uma lacuna precede o próximo alvo e domina as demais marcas daquela lacuna para todos os alvos seguintes. As janelas recebem apenas as marcas dos alvos e essas referências. O plano mantém buscas indexadas e ordenações temporárias. O `ORDER BY … LIMIT 1` nas lacunas ainda precisa examinar as séries candidatas, pois o índice atual não ordena por marca. A consulta também atende a Evolução por período, usando recursos SQL já presentes no app. O índice cronológico, os contratos de leitura e o esquema v21 foram preservados. Para reproduzir o plano e as contagens, execute `npm run benchmark:history -- --explain`.
+
+O teste F07 existente agora mede a cardinalidade das CTEs executadas e cobre a página contígua e a lista vazia. A nova regressão usa respostas esperadas independentes para zero, carga nula, empate, repetições, sessões fora da página, exercício efetivo repetido e exclusão dos métodos especiais. A paridade de todos os cartões, incluindo a última página incompleta, usa `listHistory` como referência. O benchmark mantém a massa e as asserções históricas e acrescenta a contagem das entradas reais das janelas. [Consulta](../../src/storage.ts) · [Testes](../../tests/regression.cjs) · [Instrumentação](../../tests/history-fixture.cjs) · [Benchmark](benchmarks/history.cjs)
+
+Uma comparação entre a versão original e a candidata na massa de 5.000 sessões produziu o mesmo resumo SHA-256 dos resultados serializados em cada distribuição. A comparação incluiu 167 páginas e um resultado de estatísticas por distribuição. A guarda estrutural executada com o código original falhou como esperado, com 1.820 séries entrando no ranqueamento da primeira página intercalada da fixture de CI para 580 séries elegíveis nos IDs pedidos.
+
+**Linha de base.** Antes da edição, `npm run test:performance` aprovou os cinco casos existentes. A primeira execução de `npm run benchmark:history` mediu 60,26 ms na página contígua, 189,18 ms na intercalada e 62,08 ms na restaurada. Processos posteriores oscilaram também nas operações sem alterações. A comparação pareada recarregou `src/storage.ts` de `55a9dba` no mesmo adaptador e executou os mesmos ensaios em série, alternando a ordem entre original e candidato. Cada processo usou um banco isolado, conexão quente, uma amostra de aquecimento e sete medidas por operação. O ambiente foi Windows x64 10.0.26300, Intel Core i7-13620H, Node 22.21.0 e SQLite 3.50.4. O RD01 usa 5.000 sessões, 100.000 séries e páginas de 30. A distribuição contígua cobre IDs 14971–15000 na primeira página. A troca de horários entre 10001 e 14975 estende o recorte a 10001–15000. A segunda troca restaura os dados.
+
+As medianas abaixo são as medianas das três rodadas, em ms. Os intervalos mostram o mínimo e o máximo entre as 21 amostras por cenário e variante. Chamadas e linhas da fronteira SQLite são iguais nas duas versões. Na coluna de trabalho interno, cada par indica séries no ranqueamento e marcas que entram nos máximos acumulados. O benchmark 04 mede a abertura como índice mais primeira página e usa outra distribuição de marcas.
+
+| Operação | Cenário | Antes | Depois | Diferença | Intervalo antes → depois | Chamadas / linhas | Séries / marcas antes → depois |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| listHistoryIndex | contíguo | 38,38 | 38,07 | -0,81% | 16,19–50,03 → 28,19–47,48 | 1 / 5000 | — |
+| loadHistoryPage | contíguo | 208,11 | 205,74 | -1,14% | 186,42–268,82 → 179,20–245,41 | 2 / 58 | 560 / 145 → 560 / 145 |
+| loadHistoryDetail | contíguo | 37,46 | 36,94 | -1,39% | 32,66–49,09 → 30,45–43,75 | 8 / 39 | — |
+| listHistoryIndex | intercalado | 38,39 | 40,33 | +5,05% | 33,76–50,39 → 36,85–53,10 | 1 / 5000 | — |
+| loadHistoryPage | intercalado | 617,29 | 209,02 | -66,14% | 532,69–694,04 → 169,06–322,67 | 2 / 57 | 94.120 / 23.530 → 560 / 150 |
+| loadHistoryDetail | intercalado | 38,22 | 38,66 | +1,15% | 31,86–54,86 → 30,30–54,17 | 8 / 39 | — |
+| listHistoryIndex | restaurado | 44,16 | 46,63 | +5,59% | 36,20–56,10 → 36,96–57,39 | 1 / 5000 | — |
+| loadHistoryPage | restaurado | 217,14 | 212,84 | -1,98% | 196,13–244,29 → 183,65–249,30 | 2 / 58 | 560 / 145 → 560 / 145 |
+| loadHistoryDetail | restaurado | 38,65 | 39,75 | +2,85% | 30,69–55,19 → 28,63–61,18 | 8 / 39 | — |
+| histórico | 0 | 0,13 | 0,16 | +23,08% | 0,09–0,20 → 0,06–0,34 | 1 / 0 | — |
+| estatísticas 7 dias | 0 | 2,24 | 2,23 | -0,45% | 1,26–4,42 → 1,49–4,20 | 4 / 0 | — |
+| histórico | 100 | 10,89 | 12,82 | +17,72% | 5,07–28,88 → 3,75–27,57 | 3 / 280 | — |
+| estatísticas 7 dias | 100 | 6,91 | 7,25 | +4,92% | 5,51–10,31 → 2,35–10,49 | 4 / 48 | — |
+| histórico | 500 | 22,66 | 22,46 | -0,88% | 8,41–43,23 → 8,44–38,55 | 3 / 680 | — |
+| estatísticas 7 dias | 500 | 18,21 | 17,23 | -5,38% | 11,85–20,99 → 7,44–36,16 | 4 / 48 | — |
+| histórico | 1000 | 33,76 | 32,45 | -3,88% | 13,31–42,24 → 29,25–43,71 | 3 / 1175 | — |
+| estatísticas 7 dias | 1000 | 28,45 | 28,14 | -1,09% | 9,82–45,40 → 24,10–45,21 | 4 / 43 | — |
+| histórico | 5000 | 226,03 | 241,03 | +6,64% | 69,21–323,27 → 100,43–293,53 | 3 / 5030 | — |
+| estatísticas 7 dias | 5000 | 201,03 | 215,01 | +6,95% | 63,71–244,35 → 134,40–242,79 | 4 / 13 | — |
+
+Na página intercalada, as medianas por rodada foram 620,73 / 604,25 / 617,29 ms antes e 207,04 / 209,02 / 225,27 ms depois. Houve ganho nas três rodadas. A entrada do ranqueamento caiu 99,4% e a dos máximos acumulados, 99,4%. Nas páginas contígua e restaurada, as cardinalidades foram iguais e a mediana das rodadas variou menos de 2%. A abertura na escala 100 subiu 1,93 ms na mediana e variou em direções diferentes entre rodadas. Na escala 5.000, a abertura e as estatísticas de sete dias ficaram cerca de 7% acima na comparação bruta, com ampla oscilação de tempo entre processos.
+
+Para investigar essa variação, um ensaio suplementar alternou as duas implementações a cada amostra no mesmo processo e na mesma base sintética em memória. Foram 12 pares após aquecimento, com igualdade do resultado completo conferida em cada par. No período do ensaio, o recorte abrange aproximadamente sete dias da massa RD01.
+
+| Operação contígua | Sessões | Mediana antes → depois (ms) | Intervalo antes → depois (ms) |
+| --- | ---: | ---: | ---: |
+| Abertura do Histórico | 100 | 10,39 → 10,41 | 9,20–14,96 → 8,84–12,71 |
+| Estatísticas | 100 | 7,63 → 7,08 | 6,00–8,81 → 6,14–8,61 |
+| Abertura do Histórico | 5.000 | 166,06 → 163,13 | 141,95–177,82 → 124,89–184,41 |
+| Estatísticas | 5.000 | 138,70 → 137,14 | 115,12–171,52 → 123,04–151,24 |
+
+As altas do benchmark 04 não se repetiram nesse ensaio intercalado entre implementações. O contraste é compatível com variação entre processos, e o ensaio suplementar usa uma distribuição de marcas distinta. `npm run benchmark` também concluiu os três ensaios do projeto com o candidato. A página intercalada ficou em 207,43 ms nessa execução.
+
+**Parecer.** Encerrar o defeito estrutural RD01 no SQLite de desktop. As janelas passaram a crescer com os alvos, e a busca por antecedentes continua dependente da quantidade de séries relevantes e da distribuição dos exercícios. O índice cronológico ainda percorre o histórico para alimentar filtros e calendário. O aceite de latência, espera na fila e cancelamento sob navegação rápida permanece pendente em aparelho. As medições registradas são de SQLite no Node.
+
+**Roteiro em aparelho.** Instalar os builds anterior e posterior em um Android e um iPhone. Usar uma base sintética isolada de 5.000 sessões, com horários contíguos por ID, intercalados e restaurados. Em modo avião, medir abertura, rolagem entre páginas, carregamento do detalhe e Evolução de sete dias. Alternar ficha, objetivo e datas durante a leitura e voltar do detalhe. Conferir cartões, calendário, marcas fora do período e a última página. Encerrar o processo, reabrir o app e repetir. Registrar modelo, versão do sistema, amostras por cenário, dispersão e espera de outras leituras na fila.
+
 ### Riscos residuais
 
 - O cancelamento tem pontos de verificação antes da fila e entre etapas. SQL já iniciado pode consumir a fila até o retorno. A duração nativa e a liberação de dados após sair do fluxo dependem de perfil em aparelho.

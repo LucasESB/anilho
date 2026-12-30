@@ -5,7 +5,7 @@ const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { storage, comparisonModules } = require('./sqlite.cjs');
-const { seedHistory, extendHistory, interleaveHistory, rankingInputs, firstId } = require('./history-fixture.cjs');
+const { seedHistory, extendHistory, interleaveHistory, rankingInputs, recordWindowInputs, firstId } = require('./history-fixture.cjs');
 const { loadSource } = require('./load-source.cjs');
 const workout = require('../src/workout.ts');
 const { calendarFrequency, dayStart, periodTotals, volumeText } = require('../src/progress.ts');
@@ -788,7 +788,13 @@ test('F07 D01 página mantém escopo e paridade com IDs intercalados (RD01)', as
   assert.equal(api.historyPageSize, 30);
   await api.archivePlan(1);
   const index = await api.listHistoryIndex();
-  const contiguous = rankingInputs(db, index.slice(0, 30).map(row => row.id));
+  const firstPage = index.slice(0, 30).map(row => row.id);
+  const contiguous = rankingInputs(db, firstPage);
+  const cards = reports => reports.map(({ previous, increases, ...row }) => row);
+  assert.deepEqual(await api.loadHistoryPage(firstPage), cards((await api.listHistory()).slice(0, 30)));
+  const empty = await measure(() => api.loadHistoryPage([]));
+  assert.deepEqual(empty.value, []);
+  assert.equal(empty.reads.length, 0);
   interleaveHistory(db, count);
   const scattered = await api.listHistoryIndex();
   const ids = scattered.map(row => row.id);
@@ -808,9 +814,18 @@ test('F07 D01 página mantém escopo e paridade com IDs intercalados (RD01)', as
     assert.equal(page.writes.length, 0);
     const requestedIds = new Set(requested);
     assert.ok(page.rows.every(row => requestedIds.has(row.sessionId ?? row.id)));
+    const records = page.reads.find(query => query.sql.includes('), past AS ('));
+    assert.ok(records, 'consulta de recordes da página ausente');
+    const eligible = db.prepare(`
+      SELECT count(*) AS series, count(DISTINCT sessionId) AS sessions
+      FROM session_set WHERE sessionId IN (SELECT value FROM json_each(?)) AND completedAt IS NOT NULL
+    `).get(JSON.stringify(requested));
+    const inputs = recordWindowInputs(db, records);
+    assert.equal(inputs.rankedSeries, eligible.series);
+    assert.ok(inputs.windowMarks <= 2 * 5 * eligible.sessions);
     pages.push(...page.value);
   }
-  assert.deepEqual(pages, full.map(({ previous, increases, ...row }) => row));
+  assert.deepEqual(pages, cards(full));
   assert.ok(pages.some(row => row.records.length > 0));
   const skipped = scattered.find(row => !row.registered);
   const detail = await api.loadHistoryDetail(skipped.id);
@@ -825,6 +840,45 @@ test('F07 D01 página mantém escopo e paridade com IDs intercalados (RD01)', as
   const period = new Set(stats.value.reports.map(report => report.id));
   assert.ok(stats.rows.filter(row => Object.hasOwn(row, 'sessionId') || Object.hasOwn(row, 'endedAt'))
     .every(row => period.has(row.sessionId ?? row.id)));
+});
+
+test('F07 RD01 compara marcas intermediárias na ordem de execução e mantém o exercício efetivo', async t => {
+  const { db, api } = await performanceFixture(t, 8);
+  const ids = Array.from({ length: 8 }, (_, i) => firstId + i);
+  const { libraryId } = db.prepare('SELECT libraryId FROM session_exercise WHERE sessionId=? AND position=0').get(ids[0]);
+  const setMark = db.prepare('UPDATE session_set SET grams=?, reps=? WHERE sessionId=? AND exercise=0');
+  [[null, 20], [0, 8], [0, 9], [0, 9], [100, 8], [50, 20], [100, 8], [100, 9]]
+    .forEach(([grams, reps], i) => setMark.run(grams, reps, ids[i]));
+  db.exec('UPDATE session_exercise SET libraryId=NULL WHERE position>0');
+  const duplicate = db.prepare(`
+    UPDATE session_exercise SET libraryId=?, name='Efetivo', originalLibraryId=original.libraryId,
+      originalName=original.name, id='extra-efetivo'
+    FROM plan_exercise original
+    WHERE sessionId=? AND session_exercise.position=1 AND original.planId=1 AND original.position=1
+  `);
+  duplicate.run(libraryId, ids[6]);
+  db.prepare('UPDATE session_set SET grams=100, reps=9 WHERE sessionId=? AND exercise=1').run(ids[6]);
+  db.prepare('UPDATE session_exercise SET libraryId=? WHERE sessionId=? AND position>0').run(libraryId, ids[4]);
+  db.prepare('UPDATE session_exercise SET libraryId=? WHERE sessionId=? AND position=1').run(libraryId, ids[3]);
+  db.prepare(`
+    INSERT INTO session_drop (setId, step, targetReps, grams, reps, completedAt)
+    SELECT id, 1, 8, grams, reps, completedAt FROM session_set WHERE sessionId=? AND exercise=1
+  `).run(ids[3]);
+  db.prepare("UPDATE session_set SET tempo=? WHERE sessionId=? AND exercise=1")
+    .run(JSON.stringify({ descent: 3, bottomPause: 0, ascent: 2, topPause: 0 }), ids[4]);
+  db.prepare('UPDATE session_set SET restPauseSeconds=20 WHERE sessionId=? AND exercise=2').run(ids[4]);
+  db.prepare('INSERT INTO session_circuit VALUES (?, 3, 2, 4, 0)').run(ids[4]);
+  // The unrequested 100 g mark precedes the target by ID, even with a later date.
+  db.prepare('UPDATE session SET endedAt=(SELECT endedAt FROM session WHERE id=?) + 1 WHERE id=?')
+    .run(ids[7], ids[4]);
+  const requested = [ids[1], ids[2], ids[3], ids[5], ids[6], ids[7]];
+  const page = await api.loadHistoryPage(requested);
+  assert.deepEqual(page, (await api.listHistory()).filter(row => requested.includes(row.id))
+    .map(({ previous, increases, ...row }) => row));
+  assert.deepEqual(page.flatMap(row => row.records.map(mark => [row.id, mark.grams, mark.reps])), [
+    [ids[6], 100, 9], [ids[2], 0, 9],
+  ]);
+  assert.equal(page.find(row => row.id === ids[6]).records[0].exerciseName, 'Efetivo');
 });
 
 test('F07 D03/D04 concluir e finalizar mantêm a transferência limitada sob crescimento do histórico', async t => {
