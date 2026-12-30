@@ -87,23 +87,29 @@ test.each([
 
 test('bloqueia toques concorrentes e desabilita o registro enquanto salva', async () => {
   await openWorkout();
-  const pending = deferred<SaveResult>();
-  saveSet.mockReturnValueOnce(pending.promise);
+  const pending = deferred<void>();
+  saveSet.mockImplementationOnce(async (...args): Promise<SaveResult> => {
+    await pending.promise;
+    return commitSet(...args);
+  });
   const button = action();
 
-  // Mesmo lote de eventos, antes de o React publicar o estado desabilitado.
-  await act(async () => {
-    await fireEvent.press(button);
-    await fireEvent.press(button);
-  });
-  expect(saveSet).toHaveBeenCalledTimes(1);
-  const saving = screen.getByRole('button', { name: 'Salvando…' });
-  expect(saving).toBeDisabled();
-  await fireEvent.press(saving);
-  expect(saveSet).toHaveBeenCalledTimes(1);
-  expectProgress(0);
+  try {
+    // Mesmo lote de eventos, antes de o React publicar o estado desabilitado.
+    await act(async () => {
+      await fireEvent.press(button);
+      await fireEvent.press(button);
+    });
+    expect(saveSet).toHaveBeenCalledTimes(1);
+    const saving = screen.getByRole('button', { name: 'Salvando…' });
+    expect(saving).toBeDisabled();
+    await fireEvent.press(saving);
+    expect(saveSet).toHaveBeenCalledTimes(1);
+    expectProgress(0);
+  } finally {
+    await act(async () => { pending.resolve(); });
+  }
 
-  await act(async () => { pending.resolve(commitSet(...saveSet.mock.calls[0])); });
   expectProgress(1);
   expect(action(2)).toBeEnabled();
   expect(saveSet).toHaveBeenCalledTimes(1);

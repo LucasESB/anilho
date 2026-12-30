@@ -450,3 +450,66 @@ Windows, Node 22.21.0 e npm 11.6.2. Tempos de parede em segundos. Linha de base 
 | `npm run check:release` | Tipos, 136 Node e 15 Jest passaram com a configuração padrão. Expo exportou um bundle Hermes para Android e outro para iOS em `.expo-export`. | 131,74 s |
 
 O Jest emitiu um aviso de colisão de nomes por um `package.json` em um diretório temporário preexistente do F08 sob `.cache`. O Expo emitiu avisos de configuração de cores do terminal. Os tempos locais variaram entre execuções.
+
+## Acompanhamento da estabilização após o F05
+
+### Diagnóstico
+
+- **Timeout reproduzido.** A suíte original com `--no-cache` teve 14 aprovações e um timeout de 5 s no primeiro caso de recuperação. Com cache habilitado, os 15 passaram. O F05 também registrou o problema quando o primeiro caso selecionado pertencia ao arquivo de registro.
+- **Inicialização do App e transformação tardia.** Em um recorte frio do primeiro caso de recuperação, a montagem inicial levou 5,48 s e a busca e o toque em **Retomar treino** somaram 23 ms. O caso expirou. O perfil de CPU estimou 17,23 s em pilhas do Babel fora da montagem e 2,85 s durante a montagem, com amostras também em resolução de módulos e operações de arquivo. O carregamento dos módulos da suíte antes de entrar no teste explica parte do tempo total. As transformações tardias do React Native durante o primeiro `render` concorriam pelo próprio limite do caso. Os tempos do perfil incluem o custo da instrumentação.
+- **Colisão reproduzida.** O manifesto `.cache/f08-failure-55c1f0b3-8491-4688-8105-f79783c0f64d/package.json` mantém `name: "anilho"` e contém os scripts sintéticos que verificaram a propagação de falhas de `check:release` no F08. O `testMatch` restringia os arquivos executados, mas o Haste ainda indexava esse manifesto apesar do `.gitignore`.
+- **Hipóteses sem confirmação.** A revisão com os guias do RNTL 14.2.0 encontrou as chamadas de `render`, `fireEvent` e `unmount` aguardadas. Os `findByRole` esperam transições observáveis. Os usos de `act` coordenam lotes intencionais de toques, respostas controladas e callbacks de alertas nativos. As promessas controladas vinham depois da montagem e podiam ficar sem resolução se uma asserção falhasse. Isso não explica o timeout reproduzido, que ocorreu na montagem. O cenário de treino usa descanso zero, reduz movimento e deixa a desmontagem final para a limpeza assíncrona automática do RNTL, registrada antes da restauração dos mocks. Não se estabeleceu vazamento de timer, dependência da ordem ou custo significativo da conversão e clonagem da pequena fixture como causa do timeout. A contribuição relativa da CPU e do armazenamento pode variar por máquina.
+
+### Correções
+
+- A fixture monta o App real no `beforeEach`. A primeira montagem pode custar mais de 5 s em cache frio. O gancho tem limite de 15 s, cerca de 2,7 vezes os 5,48 s medidos, para absorver variação de transformação e I/O observada entre rodadas. Os cenários continuam com o limite padrão de 5 s. A retomada na tela continua dentro do teste e os casos de remontagem aguardam a desmontagem antes de abrir uma nova instância.
+- As gravações e leituras controladas são liberadas em `finally`, dentro de `act`, mesmo diante de falha em uma asserção intermediária. Cada teste cria suas próprias séries. Os casos e as asserções de dados, acesso e contagem de operações foram preservados.
+- O Jest mantém a raiz do projeto, onde está `App.tsx`, e usa `modulePathIgnorePatterns` ancorado nela para excluir `.cache`, `.expo`, `.expo-export*`, `.metro-cache`, `build`, `coverage`, `dist` e `web-build`. A lista acompanha as saídas locais do `.gitignore`. O projeto também sobrescreve `passWithNoTests` do preset Expo para falhar se a descoberta ficar vazia. O manifesto temporário usado para reproduzir a colisão continua no disco.
+
+### Linha de base e ensaios de diagnóstico
+
+Medições no Windows com Node 22.21.0 e npm 11.6.2, com as dependências instaladas pelo projeto. A coluna Jest registra o tempo do executor. Parede inclui o comando e seu processo. Os tempos variaram com cache, I/O e instrumentação. As diferenças entre rodadas servem como referência local, sem atribuir todo o ganho à configuração do Haste.
+
+| Execução antes da correção completa | Parede | Jest | Aprovados | Falhas / timeouts | Avisos |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Suíte original com `--no-cache` | — | 127,42 s | 14/15 | 1 / 1 | Colisão |
+| Suíte original com cache habilitado | 90,79 s | 65,19 s | 15/15 | 0 / 0 | Colisão |
+| Primeiro caso de recuperação, frio e com perfil de CPU | 37,48 s | 33,39 s | 0/1 | 1 / 1 | Nenhum |
+| Suíte fria com mock experimental de SVG | 34,26 s | 28,44 s | 14/15 | 1 / 1 | Nenhum |
+
+O ensaio de SVG registrou 4,61 s na primeira montagem e ainda excedeu 5 s no primeiro caso. O mock experimental foi retirado. O ensaio com perfil e o de SVG já usavam o filtro de artefatos no Haste. Esses comandos encerraram sem aviso de recursos abertos e foram executados sem `--detectOpenHandles`.
+
+### Validação após as correções
+
+Tempos em segundos. Cada linha corresponde a uma execução. Os processos encerraram espontaneamente e nenhum log do Jest indicou recursos pendentes. A detecção dedicada usa `--detectOpenHandles` e tem custo próprio.
+
+| Comando e rodada | Parede | Jest | Node | Interface | Falhas / timeouts | Avisos |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `npm run test:ui -- --no-cache` com relatório JSON | 41,37 | 36,13 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui` 1/5 | 40,00 | 36,58 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui` 2/5 | 24,70 | 22,23 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui` 3/5 | 30,89 | 26,62 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui` 4/5 | 27,98 | 23,93 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui` 5/5 | 29,19 | 24,98 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui -- --detectOpenHandles` | 97,67 | 82,31 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run test:ui -- workout-registration` | 22,03 | 17,09 | — | 8/8 | 0 / 0 | Nenhum |
+| `npm run test:ui -- workout-recovery` | 20,97 | 17,07 | — | 7/7 | 0 / 0 | Nenhum |
+| `npm run test:ui -- --randomize --seed=24680` com `CI=true` | 30,48 | 26,04 | — | 15/15 | 0 / 0 | Nenhum |
+| `npm run check` 1/3 | 89,16 | 23,60 | 136/136 | 15/15 | 0 / 0 | APIs experimentais do Node |
+| `npm run check` 2/3 | 68,25 | 13,23 | 136/136 | 15/15 | 0 / 0 | APIs experimentais do Node |
+| `npm run check` 3/3 | 47,40 | 13,06 | 136/136 | 15/15 | 0 / 0 | APIs experimentais do Node |
+| `npm run check:release` | 101,86 | 13,42 | 136/136 | 15/15 | 0 / 0 | APIs experimentais do Node e cores do terminal no Expo |
+
+O tempo do Jest com cache frio caiu de 127,42 s para 36,13 s nas rodadas observadas. Na rodada corrigida, o primeiro caso de recuperação somou 5,89 s incluindo o gancho, seguido por casos de 0,25 a 0,68 s incluindo preparação. A separação do prazo de montagem permite completar esse primeiro caso com o mesmo limite de 5 s para as interações. As cinco rodadas consecutivas levaram de 24,70 a 40,00 s de parede, com mediana de 29,19 s.
+
+No F05, os dois `check` com timeout levaram 144,27 s e 75,55 s. As três rodadas atuais passaram, incluindo a tipagem, entre 47,40 e 89,16 s. Os avisos do Node são de `node:sqlite` e `MockTimers`, ambos experimentais no Node fixado pelo projeto.
+
+O `check:release` passou com tipagem e foi de 131,74 s no F05 a 101,86 s nesta rodada. O Metro registrou 25,72 s para iOS e 35,10 s para Android e gerou um arquivo Hermes `.hbc` para cada plataforma em `.expo-export`. O aviso do Expo registrou a precedência de `FORCE_COLOR` sobre `NO_COLOR`.
+
+Após a exportação, `--listTests` selecionou somente os dois arquivos de interface, sem avisos. O tempo de parede de inicialização e descoberta, sem executar testes, foi 11,66 s com `--no-cache` e 2,27 s com cache habilitado. Um filtro sem correspondências confirmou a saída 1 por descoberta vazia em 5,11 s. Nenhum diretório `anilho-test-*` permaneceu no temporário do ambiente após a matriz. Os logs locais da matriz ficaram sob `.cache/stabilization-v1-*`.
+
+### Ambiente, riscos residuais e parecer
+
+- O manifesto, o lockfile e as versões instaladas conferem. A revisão local do workflow confirmou `ubuntu-latest`, Node 22.21.0, `npm ci` e os comandos de qualidade existentes. O filtro de caminhos foi conferido com raízes normalizadas de Windows e Ubuntu. WSL retornou acesso negado e o daemon Linux do Docker estava indisponível. A confirmação de instalação limpa e execução em Ubuntu continua pendente no GitHub Actions.
+- O custo da primeira montagem continua sujeito a transformações a frio e carga de I/O. O detector procura recursos abertos que o Jest consegue rastrear. Os testes de leitura e gravação controladas têm liberação explícita das promessas. Retomada real em modo avião, teclado e encerramento de processo continuam sujeitos a testes em aparelho.
+- **Parecer.** A estabilidade local permite iniciar o F04 com uma linha de base para comparar o impacto da instrumentação. A execução real do workflow em Ubuntu é a evidência pendente para o ambiente de CI.

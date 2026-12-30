@@ -4,7 +4,7 @@ import { AccessibilityInfo, Platform } from 'react-native';
 import {
   action, alertButtons, commitSet, completionCalls, deferred, enter, expectProgress,
   launchWorkout, loadField, loadPrevious, loadWorkout, loadWorkoutStart, openWorkout, pressAlert,
-  repsField, saveSet, startWorkout,
+  remountApp, repsField, saveSet, startWorkout,
 } from './workout-fixture';
 import { UnconfirmedWrite } from '../../src/storage';
 
@@ -34,9 +34,9 @@ test('falha antes da confirmação mantém exercício, valores e série selecion
 });
 
 test('Tentar novamente repete a leitura de referências após confirmar a retomada', async () => {
-  const app = await openWorkout();
+  await openWorkout();
   await fireEvent.press(action());
-  await app.unmount();
+  await remountApp();
 
   loadPrevious.mockRejectedValueOnce(syntheticError);
   await launchWorkout();
@@ -55,20 +55,26 @@ test('Tentar novamente repete a leitura de referências após confirmar a retoma
 test('a falha após confirmar o registro recarrega o estado e bloqueia comandos durante a leitura', async () => {
   await openWorkout();
   failNextFeedback();
-  const snapshot = deferred<Awaited<ReturnType<typeof loadWorkout>>>();
+  const snapshot = deferred<void>();
   const readPersisted = loadWorkout.getMockImplementation()!;
-  loadWorkout.mockReturnValueOnce(snapshot.promise);
-  await fireEvent.press(action());
+  loadWorkout.mockImplementationOnce(async () => {
+    await snapshot.promise;
+    return readPersisted();
+  });
+  try {
+    await fireEvent.press(action());
 
-  expect(alertButtons('Não foi possível atualizar a tela.').map(button => button.text)).toEqual(['Fechar']);
-  expect(loadWorkout).toHaveBeenCalledTimes(1);
-  expect(loadPrevious).toHaveBeenCalledTimes(1);
-  const blocked = action(2);
-  expect(blocked).toBeDisabled();
-  await fireEvent.press(blocked);
-  expect(saveSet).toHaveBeenCalledTimes(1);
+    expect(alertButtons('Não foi possível atualizar a tela.').map(button => button.text)).toEqual(['Fechar']);
+    expect(loadWorkout).toHaveBeenCalledTimes(1);
+    expect(loadPrevious).toHaveBeenCalledTimes(1);
+    const blocked = action(2);
+    expect(blocked).toBeDisabled();
+    await fireEvent.press(blocked);
+    expect(saveSet).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => { snapshot.resolve(); });
+  }
 
-  await act(async () => { snapshot.resolve(await readPersisted()); });
   expect(loadPrevious.mock.calls).toEqual([[7], [7]]);
   await fireEvent.press(screen.getByRole('button', { name: /Agachamento.*1 de 2 séries concluídas/ }));
   expectProgress(1);
@@ -145,9 +151,9 @@ test('verificação de gravação revertida mantém os valores e permite continu
 });
 
 test('remontar o aplicativo retoma com uma única série concluída', async () => {
-  const first = await openWorkout();
+  await openWorkout();
   await fireEvent.press(action());
-  await first.unmount();
+  await remountApp();
 
   await openWorkout();
   expect(loadWorkoutStart).toHaveBeenCalledTimes(2);

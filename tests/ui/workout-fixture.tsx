@@ -26,13 +26,13 @@ export const { loadWorkoutStart, loadWorkout, startWorkout, loadPrevious, saveSe
 export const completionCalls = () => saveSet.mock.calls.filter(([, , , complete]) => complete);
 
 const timestamp = 1_800_000_000_000;
-const defaultSet: TrainingSet = {
-  id: 21, number: 1, exercise: 0, grams: 20000, reps: 10,
-  targetGrams: 20000, targetReps: 10, completedAt: null, stoppedAt: null,
-  drops: [], tempo: null, restPauseSeconds: null,
-};
 
 function activeSession(): Session {
+  const firstSet: TrainingSet = {
+    id: 21, number: 1, exercise: 0, grams: 20000, reps: 10,
+    targetGrams: 20000, targetReps: 10, completedAt: null, stoppedAt: null,
+    drops: [], tempo: null, restPauseSeconds: null,
+  };
   return {
     id: 7, planId: 3, name: 'Treino A', division: '', objective: '',
     startedAt: timestamp, rest: null, circuits: [],
@@ -41,14 +41,17 @@ function activeSession(): Session {
       rest: 0, detail: '', guidance: null, note: null, skipped: 0,
       originalLibraryId: null, originalName: null,
     }],
-    sets: [defaultSet, { ...defaultSet, id: 22, number: 2, grams: 22000, targetGrams: 22000 }],
+    sets: [firstSet, { ...firstSet, drops: [], id: 22, number: 2, grams: 22000, targetGrams: 22000 }],
   };
 }
 
 export type SaveResult = Awaited<ReturnType<typeof storage.saveSet>>;
 let persisted: Session;
+let app: Awaited<ReturnType<typeof render>>;
 
-beforeEach(() => {
+// The first render can transform lazy React Native imports with a cold cache.
+// Give setup its own budget without extending the deadline for user interactions.
+beforeEach(async () => {
   persisted = activeSession();
   const read = () => ({
     session: structuredClone(persisted), plans: [], objectives: [], activity: [], last: null,
@@ -61,7 +64,8 @@ beforeEach(() => {
   saveSet.mockImplementation(async (...args) => commitSet(...args));
   jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
   jest.spyOn(Alert, 'alert').mockImplementation(() => {});
-});
+  app = await render(<App />);
+}, 15_000);
 
 afterEach(() => {
   jest.restoreAllMocks();
@@ -84,15 +88,17 @@ export function deferred<T>() {
 }
 
 export async function launchWorkout() {
-  const app = await render(<App />);
   await fireEvent.press(await screen.findByRole('button', { name: 'Retomar treino' }));
-  return app;
 }
 
 export async function openWorkout() {
-  const app = await launchWorkout();
+  await launchWorkout();
   await screen.findByRole('header', { name: 'Agachamento' });
-  return app;
+}
+
+export async function remountApp() {
+  await app.unmount();
+  app = await render(<App />);
 }
 
 export function action(series = 1) {
