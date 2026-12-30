@@ -399,3 +399,54 @@ Os testes, fixtures, configuração Jest e lockfile foram preservados. Os comand
 3. Quando o workflow estiver em `main`, use **Run workflow** e marque a opção de exportação. Confira `npm run check:release` e os dois bundles nos logs.
 
 **Parecer.** F08 implementado e validado localmente no Windows. A primeira execução no GitHub ainda precisa confirmar a instalação limpa, o cache, os gatilhos e a execução em Ubuntu. A exportação valida os bundles JavaScript. Os fluxos que dependem do dispositivo continuam sujeitos à validação em build instalado.
+
+## Acompanhamento F05 · Validação de cargas, entradas e limites
+
+### Diagnóstico
+
+| Caminho | Contrato observado |
+| --- | --- |
+| [Domínio](../../src/workout.ts) | `validateSet` valida a sintaxe e o inteiro seguro. `parseSet` repete essa validação antes de converter kg em gramas por partes com `loadInGrams`. Aceita espaços externos, parte inteira obrigatória e até três casas após vírgula ou ponto. Carga vazia vira `null`, zero permanece numérico. Reps são inteiras positivas até 9.007.199.254.740.991. `formatKg` divide em quociente e resto, e `formatSet` omite a carga quando nula. |
+| [Treino e editor](../../App.tsx) | A entrada digitada fica no rascunho visual. Só pares válidos disparam ajuste persistente. Confirmar valida de novo, destaca o campo inválido e mantém o texto. O limite visual do campo de carga ativo é 16 caracteres e o de reps é nove. A maior carga aceita pelo domínio, com três casas, precisa de 17 caracteres. O teclado e o truncamento são nativos. |
+| [Metas e revisão](../../src/workout.ts), [prévia](../../src/planChanges.ts), [campos da revisão](../../src/PlanReview.tsx) | `planValidationIssue` reaproveita `validateSet` e restringe reps a nove dígitos em séries comuns e estações. A revisão tem uma verificação visual própria de comprimento e a prévia valida a ficha resultante. Reduções usam a validação geral no domínio, embora também tenham limite de nove dígitos no campo. A revisão aplica metas e mantém os valores executados no histórico. |
+| [Persistência e referência anterior](../../src/storage.ts) | `savePlan` valida a ficha e `writePlanBlocks` grava metas e reduções convertidas. `saveSet` converte antes de gravar valores da série ou etapa. `applyLoad` recebe gramas e valida o inteiro seguro não negativo. `readSession` e `readPlans` releem os números do SQLite. `readPrevious` e `lastTraditionalSet` recuperam a última série tradicional aplicável. O histórico individual usa a biblioteca efetiva. |
+| [Métricas](../../src/storage.ts), [gráfico](../../src/ExerciseHistoryChart.tsx) e [apresentação](../../src/progress.ts) | O SQL soma reps e gramas × reps nas bases e etapas executadas. O gráfico agrega séries tradicionais em JavaScript. `periodTotals` soma volumes preservando ausência quando todos são nulos. `volumeText` tem outra conversão para kg, com divisão em ponto flutuante e formatação localizada. |
+
+### Matriz automatizada
+
+| Classe | Entradas e resultados |
+| --- | --- |
+| Carga ausente e zero | `""` e espaços → NULL. `0` e `0.000` → 0 g. A apresentação distingue vazio de `0 kg`. |
+| Carga válida | `10` e `00010` → 10.000 g. `10,5` e `10.5` → 10.500 g. `10,05` e `10.050` → 10.050 g. `10,125` e `10.125` → 10.125 g. |
+| Precisão e fronteira | `0,001`, `0,010` e `0,100` → 1, 10 e 100 g. `1.005` com espaços externos → 1.005 g. `1,001` → 1.001 g. `9007199254740.990` e `9007199254740,991` → 9.007.199.254.740.990 e 9.007.199.254.740.991 g. |
+| Carga recusada | Negativos, sinais, letras, unidades anexadas, caracteres especiais, separadores mistos ou repetidos, casas excedentes, decimais incompletos, notação científica, NaN, Infinity, espaços internos, limite excedido e sequência de mil dígitos 9. |
+| Repetições | Aceita 1, 12, `007` com espaços externos, 999.999.999 e os dois últimos inteiros seguros. Recusa vazio, espaços sozinhos, zero, negativos, decimais, letras, sinal positivo, espaços internos, notação científica e 9.007.199.254.740.992. |
+
+### Cenários e eficácia
+
+- Seis casos Node, com tabelas de expectativas literais, cobrem validação, apresentação, ida e volta pelo SQLite, metas e histórico relidos, última conclusão fora da ordem numérica das séries, rejeição de gravações e tratamento de reduções. As rejeições conferem mensagens e estado persistido. O caso RE01 ganhou verificações de metas inválidas na prévia e na aplicação, mantendo ficha e histórico.
+- Quatro casos Jest exercitam registro vazio e zero e correção de carga decimal incompleta ou reps zero. Conferem que a tentativa inválida preserva o texto e não dispara ajuste nem conclusão. Após correção há um ajuste e uma conclusão. Os dois casos existentes de vírgula e ponto continuam cobrindo a equivalência na tela.
+- Os testes existentes de treino integrado, troca atômica, ordem de conclusão e métodos continuam cobrindo cópia de cargas em avulsas, troca com limpeza de cargas e métricas pelo substituto, circuitos e rest-pause. O novo cenário de drop acrescenta redução decimal de 10 g após uma base de 1.005 g e verifica 3.035 g·rep para cinco repetições.
+- Em cópia isolada, retirar o preenchimento à direita da fração fez a matriz rejeitar o resultado mutado de 10.005 g para `10,5`, cujo esperado é 10.500 g. Cinco casos passaram e um falhou na cópia. O código de produção ficou intacto.
+
+### Defeito observado, riscos e parecer
+
+- `formatKg` preserva a carga individual até o último grama seguro. `volumeText` exibe 9.007.199.254.740.990 e 9.007.199.254.740.991 g como “9.007.199.254.740,99 kg”. A caracterização mantém os dois resultados reproduzíveis. Em correção separada, formatar volumes inteiros com quociente e resto e transformar a caracterização em regressão da precisão esperada.
+- Mesmo com cargas e reps válidas individualmente, multiplicações e somas podem ultrapassar a faixa segura de `Number`. O volume no SQL usa ponto flutuante e o gráfico e os totais de período também podem perder precisão. Definir a representação de agregados e a política para extremos antes de alterar esses cálculos. A divergência entre o comprimento dos campos e a capacidade do domínio também merece decisão separada.
+- SQLite de desktop e mocks de interface cobrem o contrato automatizado. Teclado decimal, limite de caracteres e retomada após encerramento em modo avião ainda dependem de build instalado.
+- **Parecer.** O escopo de cobertura do F05 fica apto a encerramento. A precisão do volume extremo permanece como defeito de produção separado.
+
+### Validação local
+
+Windows, Node 22.21.0 e npm 11.6.2. Tempos de parede em segundos. Linha de base com 130 testes Node e 11 Jest. Com a ampliação, 136 Node e 15 Jest.
+
+| Execução | Resultado | Tempo |
+| --- | --- | ---: |
+| `node --test --test-name-pattern=F05 tests/skip.cjs tests/regression.cjs` | 6 casos passaram. O TAP também conta o arquivo sem casos correspondentes. | 1,94 s |
+| Mesmo recorte com `F05\|RE01` após reforçar a prévia | 7 casos passaram, além do subteste de arquivo. | 2,64 s |
+| `npm run test:ui -- workout-registration -t F05 --testTimeout=30000` | 4 casos passaram. Duas execuções com o limite padrão de 5 s expiraram no primeiro caso. | 40,50 s |
+| Primeira execução de `npm run check` | Tipos e 136 Node passaram. Jest teve 14 aprovações e um timeout de 5 s no primeiro teste de recuperação preexistente. | 144,27 s |
+| Segunda execução de `npm run check` | Tipos e 136 Node passaram. O mesmo teste de recuperação voltou a atingir o timeout de 5 s. | 75,55 s |
+| `npm run check:release` | Tipos, 136 Node e 15 Jest passaram com a configuração padrão. Expo exportou um bundle Hermes para Android e outro para iOS em `.expo-export`. | 131,74 s |
+
+O Jest emitiu um aviso de colisão de nomes por um `package.json` em um diretório temporário preexistente do F08 sob `.cache`. O Expo emitiu avisos de configuração de cores do terminal. Os tempos locais variaram entre execuções.

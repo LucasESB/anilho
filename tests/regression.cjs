@@ -6,7 +6,7 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { storage, comparisonModules } = require('./sqlite.cjs');
 const workout = require('../src/workout.ts');
-const { calendarFrequency, dayStart, periodTotals } = require('../src/progress.ts');
+const { calendarFrequency, dayStart, periodTotals, volumeText } = require('../src/progress.ts');
 const { spokenDuration, watchRestDeadline } = require('../src/restClock.ts');
 const { DraftWrites } = require('../src/draftWrites.ts');
 const { reorderWindow } = require('../src/reorderWindow.ts');
@@ -121,6 +121,136 @@ const single = (libraryId, method={}, count=1) => ({ kind:'exercise', exercise:{
 }});
 const plan = (name, blocks=[single(1),single(2)]) => ({name,objective:'Base',blocks});
 
+const loadError = 'Informe uma carga válida em kg, com até três casas decimais.';
+const repsError = 'Informe um número inteiro de repetições maior que zero.';
+
+test('F05 cargas válidas preservam gramas e apresentação em kg', () => {
+  const cases = [
+    ['', null, ''], [' \t ', null, ''], ['0', 0, '0'], ['0.000', 0, '0'],
+    ['10', 10000, '10'], ['00010', 10000, '10'],
+    ['10,5', 10500, '10,5'], ['10.5', 10500, '10,5'],
+    ['10,05', 10050, '10,05'], ['10.050', 10050, '10,05'],
+    ['10,125', 10125, '10,125'], ['10.125', 10125, '10,125'],
+    ['0,001', 1, '0,001'], ['0,010', 10, '0,01'], ['0,100', 100, '0,1'],
+    ['  1.005\t', 1005, '1,005'], ['1,001', 1001, '1,001'],
+    ['9007199254740.990', 9007199254740990, '9007199254740,99'],
+    ['9007199254740,991', 9007199254740991, '9007199254740,991'],
+  ];
+  for (const [kg, grams, display] of cases) {
+    const label = JSON.stringify(kg);
+    assert.equal(workout.validateSet(kg, '8'), null, label);
+    assert.deepEqual(workout.parseSet(input(kg)), {grams, reps:8}, label);
+    assert.equal(workout.formatKg(grams), display, label);
+    assert.deepEqual(workout.parseSet(input(display)), {grams, reps:8}, label);
+  }
+  assert.equal(workout.formatSet({grams:null, reps:8}), '8 rep.');
+  assert.equal(workout.formatSet({grams:0, reps:8}), '0 kg × 8 rep.');
+});
+
+test('F05 cargas inválidas são recusadas sem normalização silenciosa', () => {
+  for (const kg of [
+    '-1', '-0', 'abc', '+2', '10 kg', '1#', '1,,2', '1..2', '1,2.3', '1.2,3',
+    '1,0000', '0.0001', '1,', '1.', ',5', '.5', ',', '1e2', 'NaN', 'Infinity',
+    '1 0', '1, 5', '9007199254740.992', '9007199254741', '9'.repeat(1000),
+  ]) {
+    assert.equal(workout.validateSet(kg, '8'), loadError, JSON.stringify(kg));
+    assert.throws(() => workout.parseSet(input(kg)), {message:loadError}, JSON.stringify(kg));
+  }
+});
+
+test('F05 repetições exigem inteiros positivos seguros', () => {
+  for (const [reps, expected] of [
+    ['1', 1], ['12', 12], ['  007\t', 7], ['999999999', 999999999],
+    ['9007199254740990', 9007199254740990], ['9007199254740991', 9007199254740991],
+  ]) {
+    assert.equal(workout.validateSet('0', reps), null, reps);
+    assert.deepEqual(workout.parseSet(input('0', reps)), {grams:0, reps:expected}, reps);
+  }
+  for (const reps of ['', ' ', '0', '-1', '1,0', '1.0', 'abc', '1e2', '+1', '1 2', '9007199254740992']) {
+    assert.equal(workout.validateSet('0', reps), repsError, JSON.stringify(reps));
+    assert.throws(() => workout.parseSet(input('0', reps)), {message:repsError}, JSON.stringify(reps));
+  }
+});
+
+test('F05 metas e registros preservam NULL, zero e gramas inteiros após reabrir', async t => {
+  const {api, f} = await setup(t);
+  const goals = [input(''), input('0,000'), input('1.001'), input('9007199254740,991', '1')];
+  await api.savePlan(1, plan('A', [single(1, {sets:goals, rest:'0'}, goals.length)]));
+  const session = await api.startWorkout(1);
+  // Execute em ordem diferente da prescrição para distinguir a última conclusão.
+  for (const i of [0, 1, 3, 2]) {
+    await api.saveSet(session.id, session.sets[i].id, goals[i], true);
+    t.mock.timers.tick(1);
+  }
+  await api.finishWorkout(session.id, 'complete');
+
+  const reopened = f.open();
+  const expected = [[null, 8], [0, 8], [1001, 8], [9007199254740991, 1]];
+  for (const table of ['plan_set', 'session_set']) {
+    const rows = f.rows(`SELECT grams, reps, typeof(grams) AS kind FROM ${table} ORDER BY number`);
+    assert.deepEqual(rows.map(row => [row.grams, row.reps, row.kind]), [
+      [null, 8, 'null'], [0, 8, 'integer'], [1001, 8, 'integer'], [9007199254740991, 1, 'integer'],
+    ]);
+  }
+  const detail = await reopened.loadHistoryEntry(session.id);
+  assert.deepEqual(detail.sets.map(set => [set.grams, set.reps]), expected);
+  assert.deepEqual(detail.sets.map(set => [set.targetGrams, set.targetReps]), expected);
+  const {entries, record} = await reopened.listExerciseHistory(1);
+  assert.deepEqual(entries.map(entry => entry.id), [session.id]);
+  assert.deepEqual(entries[0].sets.map(set => [set.grams, set.reps]), expected);
+  assert.equal(record.grams, 9007199254740991);
+  const display = detail.sets.map(set => workout.formatKg(set.grams));
+  assert.deepEqual(display, ['', '0', '1,001', '9007199254740,991']);
+  assert.deepEqual(display.map(kg => workout.parseSet(input(kg)).grams), [null, 0, 1001, 9007199254740991]);
+  const next = await reopened.startWorkout(1);
+  assert.deepEqual(next.sets.map(set => [set.targetGrams, set.targetReps]), expected);
+  assert.deepEqual((await reopened.loadPrevious(next.id)).get(1), {grams:1001, reps:8, note:null});
+  assert.deepEqual({...await reopened.lastTraditionalSet(1)}, {grams:1001, reps:8});
+  f.check();
+});
+
+test('F05 recusa metas e registros inválidos e preserva a precisão nas reduções', async t => {
+  const {api, f} = await setup(t);
+  const original = (await api.loadWorkout()).plans;
+  for (const [values, error] of [
+    [input('1,0001'), /carga válida/],
+    [input('10', '0'), /repetições maior que zero/],
+    [input('10', '1000000000'), /999\.999\.999/],
+  ]) {
+    await assert.rejects(api.savePlan(1, plan('A', [single(1, {sets:[values]})])), error);
+    assert.deepEqual((await api.loadWorkout()).plans, original);
+  }
+  await assert.rejects(api.savePlan(1, plan('A', [single(1, {drops:[input('1,')]})])), /redução 1.*carga válida/);
+  await api.savePlan(1, plan('A', [single(1, {sets:[input('1,005','3')], drops:[input('0.010','2')], rest:'0'})]));
+  const session = await api.startWorkout(1);
+  const id = session.sets[0].id;
+  await assert.rejects(api.saveSet(session.id, id, input('1,'), false), {message:loadError});
+  await assert.rejects(api.saveSet(session.id, id, input('0', '9007199254740992'), true), {message:repsError});
+  assert.deepEqual((await api.loadWorkout()).session, session);
+  await api.saveSet(session.id, id, input('1,005','3'), true);
+  const pending = (await api.loadWorkout()).session;
+  await assert.rejects(api.saveSet(session.id, id, input('0.0001','2'), true, 1), {message:loadError});
+  assert.deepEqual((await api.loadWorkout()).session, pending);
+  await api.saveSet(session.id, id, input('0.010','2'), true, 1);
+  const reopened = f.open();
+  const {sets:[set]} = (await reopened.loadWorkout()).session;
+  assert.deepEqual([set.grams, set.reps, set.targetGrams, set.targetReps], [1005, 3, 1005, 3]);
+  assert.deepEqual(set.drops.map(step => [step.grams, step.reps]), [[10, 2]]);
+  const report = await reopened.finishWorkout(session.id, 'complete');
+  assert.equal(report.repetitions, 5);
+  assert.equal(report.volume, 3035);
+  assert.equal(volumeText(report.volume), '3,035 kg');
+  assert.equal((await reopened.listExerciseHistory(1)).entries.length, 0);
+  f.check();
+});
+
+test('F05 caracteriza perda de um grama na apresentação do volume máximo seguro', () => {
+  // Defeito observado: a divisão em ponto flutuante faz dois inteiros distintos
+  // aparecerem com o mesmo volume. A carga individual usa formatKg e é exata.
+  assert.equal(volumeText(9007199254740991), '9.007.199.254.740,99 kg');
+  assert.equal(volumeText(9007199254740990), '9.007.199.254.740,99 kg');
+});
+
 for (const version of [12, 20]) {
   test(`F01 v${version} preserva histórico paginado, rascunho e prazo de descanso em arquivo`, async t => {
     const f = file(t);
@@ -233,6 +363,16 @@ test('RE01 prévia combinada corresponde à ficha reaberta', async t => {
   await assert.rejects(api.updateFromWorkout(id, {keys:[], goals}), /Selecione uma alteração/);
 
   const keys = diff.changes.map(change => change.key);
+  for (const [invalidGoal, error] of [
+    [input('2,5001', '11'), /carga válida/],
+    [input('2,5', '1000000000'), /999\.999\.999/],
+  ]) {
+    const invalid = {keys, goals:{[avulsa.id]:invalidGoal}};
+    assert.match(previewPlan(diff, invalid).error, error);
+    await assert.rejects(api.updateFromWorkout(id, invalid), error);
+    assert.deepEqual((await api.loadWorkout()).plans[0], original);
+    assert.deepEqual(await api.loadHistoryEntry(id), history);
+  }
   const addLabel = diff.changes.find(change => change.key === 'add:' + avulsa.id).label;
   assert.match(addLabel, /^Posição original 1 · adicionar série/);
   const selection = {keys, goals};

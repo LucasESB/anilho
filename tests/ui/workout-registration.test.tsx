@@ -40,6 +40,51 @@ test('conclui uma série pré-preenchida em um toque e seleciona a próxima', as
   expect(loadField(2)).toHaveDisplayValue('22');
 });
 
+test.each([
+  ['', null, 'Concluída · 10 rep.'],
+  ['0', 0, 'Concluída · 0 kg × 10 rep.'],
+] as const)('F05 registra carga %j preservando a distinção entre vazio e zero', async (kg, grams, label) => {
+  await openWorkout();
+  await fireEvent.changeText(loadField(), kg);
+  expect(loadField()).toHaveDisplayValue(kg);
+  expect(saveSet.mock.calls).toEqual([[7, 21, {kg, reps:'10'}, false, 0]]);
+  await fireEvent.press(action());
+  expect(completionCalls()).toEqual([[7, 21, {kg, reps:'10'}, true, 0]]);
+  const call = saveSet.mock.results[1];
+  if (call.type !== 'return') throw new Error('O registro não retornou um resultado.');
+  const result = await call.value;
+  expect(result.session.sets[0]).toMatchObject({grams, reps:10});
+  expect(screen.getByText(label)).toBeOnTheScreen();
+  expectProgress(1);
+});
+
+test.each([
+  ['carga', loadField, '10,', '10,125', 'Informe uma carga válida em kg, com até três casas decimais.',
+    {kg:'10,125', reps:'10'}, 'Concluída · 10,125 kg × 10 rep.'],
+  ['repetições', repsField, '0', '12', 'Informe um número inteiro de repetições maior que zero.',
+    {kg:'20', reps:'12'}, 'Concluída · 20 kg × 12 rep.'],
+] as const)('F05 mantém %s inválidas em edição até a correção', async (
+  _name, field, invalid, corrected, message, input, label,
+) => {
+  await openWorkout();
+  await fireEvent.changeText(field(), invalid);
+  expect(field()).toHaveDisplayValue(invalid);
+  expect(saveSet).not.toHaveBeenCalled();
+  await fireEvent.press(action());
+  expect(screen.getByText(message)).toBeOnTheScreen();
+  expect(field()).toHaveDisplayValue(invalid);
+  expect(saveSet).not.toHaveBeenCalled();
+  expectProgress(0);
+
+  await fireEvent.changeText(field(), corrected);
+  expect(screen.queryByText(message)).not.toBeOnTheScreen();
+  expect(saveSet.mock.calls).toEqual([[7, 21, input, false, 0]]);
+  await fireEvent.press(action());
+  expect(completionCalls()).toEqual([[7, 21, input, true, 0]]);
+  expect(screen.getByText(label)).toBeOnTheScreen();
+  expectProgress(1);
+});
+
 test('bloqueia toques concorrentes e desabilita o registro enquanto salva', async () => {
   await openWorkout();
   const pending = deferred<SaveResult>();
