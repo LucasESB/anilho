@@ -244,11 +244,44 @@ test('F05 recusa metas e registros inválidos e preserva a precisão nas reduç�
   f.check();
 });
 
-test('F05 caracteriza perda de um grama na apresentação do volume máximo seguro', () => {
-  // Defeito observado: a divisão em ponto flutuante faz dois inteiros distintos
-  // aparecerem com o mesmo volume. A carga individual usa formatKg e é exata.
-  assert.equal(volumeText(9007199254740991), '9.007.199.254.740,99 kg');
+test('F05 distingue volumes consecutivos no limite seguro', () => {
   assert.equal(volumeText(9007199254740990), '9.007.199.254.740,99 kg');
+  assert.equal(volumeText(Number.MAX_SAFE_INTEGER), '9.007.199.254.740,991 kg');
+});
+
+test('F05 formata volumes inteiros em pt-BR com precisão de um grama', () => {
+  for (const [grams, expected] of [
+    [0, '0 kg'],
+    [-0, '-0 kg'],
+    [1, '0,001 kg'],
+    [10, '0,01 kg'],
+    [100, '0,1 kg'],
+    [999, '0,999 kg'],
+    [1000, '1 kg'],
+    [1001, '1,001 kg'],
+    [1010, '1,01 kg'],
+    [1100, '1,1 kg'],
+    [1500, '1,5 kg'],
+    [3035, '3,035 kg'],
+    [1000000, '1.000 kg'],
+    [12500500, '12.500,5 kg'],
+    [-1, '-0,001 kg'],
+    [-Number.MAX_SAFE_INTEGER, '-9.007.199.254.740,991 kg'],
+  ]) {
+    assert.equal(volumeText(grams), expected, `volume em gramas: ${grams}`);
+  }
+});
+
+test('F05 preserva a formatação de valores fracionários e fora da faixa segura', () => {
+  for (const [grams, expected] of [
+    [0.49, '0 kg'],
+    [0.5, '0,001 kg'],
+    [1000.5, '1,001 kg'],
+    [-1000.5, '-1,001 kg'],
+    [9007199254740992, '9.007.199.254.740,992 kg'],
+  ]) {
+    assert.equal(volumeText(grams), expected, `volume em gramas: ${grams}`);
+  }
 });
 
 for (const version of [12, 20]) {

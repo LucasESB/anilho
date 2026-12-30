@@ -18,7 +18,15 @@ export function historyGroup(time: number, now: number) {
 }
 
 export function volumeText(grams: number) {
-  return (grams / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 3 }) + ' kg';
+  if (!Number.isSafeInteger(grams)) {
+    return (grams / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 3 }) + ' kg';
+  }
+
+  const magnitude = Math.abs(grams);
+  const remainder = magnitude % 1000;
+  const whole = Math.sign(grams) * ((magnitude - remainder) / 1000);
+  const fraction = String(remainder).padStart(3, '0').replace(/0+$/, '');
+  return whole.toLocaleString('pt-BR') + (fraction ? ',' + fraction : '') + ' kg';
 }
 
 export function durationText(milliseconds: number) {

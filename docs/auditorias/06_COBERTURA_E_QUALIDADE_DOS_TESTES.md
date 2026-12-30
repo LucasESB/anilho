@@ -513,3 +513,36 @@ Após a exportação, `--listTests` selecionou somente os dois arquivos de inter
 - O manifesto, o lockfile e as versões instaladas conferem. A revisão local do workflow confirmou `ubuntu-latest`, Node 22.21.0, `npm ci` e os comandos de qualidade existentes. O filtro de caminhos foi conferido com raízes normalizadas de Windows e Ubuntu. WSL retornou acesso negado e o daemon Linux do Docker estava indisponível. A confirmação de instalação limpa e execução em Ubuntu continua pendente no GitHub Actions.
 - O custo da primeira montagem continua sujeito a transformações a frio e carga de I/O. O detector procura recursos abertos que o Jest consegue rastrear. Os testes de leitura e gravação controladas têm liberação explícita das promessas. Retomada real em modo avião, teclado e encerramento de processo continuam sujeitos a testes em aparelho.
 - **Parecer.** A estabilidade local permite iniciar o F04 com uma linha de base para comparar o impacto da instrumentação. A execução real do workflow em Ubuntu é a evidência pendente para o ambiente de CI.
+
+## Acompanhamento F05 · Precisão na apresentação de volumes
+
+### Causa e correção
+
+A divisão de gramas por 1.000 antes da formatação podia arredondar a parte fracionária em ponto flutuante perto do limite seguro. Em [src/progress.ts](../../src/progress.ts), `volumeText` agora separa o resto em gramas e divide apenas a parte que é múltipla de 1.000. A parte inteira recebe o agrupamento pt-BR e o resto fornece até três dígitos após a vírgula, com zeros finais removidos. Valores fracionários e fora da faixa de inteiros seguros seguem pela formatação anterior.
+
+| Entrada em gramas | Antes | Depois |
+| ---: | --- | --- |
+| 3.035 | 3,035 kg | 3,035 kg |
+| 12.500.500 | 12.500,5 kg | 12.500,5 kg |
+| 9.007.199.254.740.990 | 9.007.199.254.740,99 kg | 9.007.199.254.740,99 kg |
+| 9.007.199.254.740.991 | 9.007.199.254.740,99 kg | 9.007.199.254.740,991 kg |
+
+### Consumidores
+
+- O histórico em `App.tsx` e o resumo em `ProgressViews.tsx` recebem o volume da sessão calculado no SQLite. Na comparação entre sessões, a tela calcula a diferença e passa a magnitude ao formatador. Os totais semanal e por período somam os relatórios em JavaScript. As telas tratam a ausência antes de formatar e exibem zero como volume registrado.
+- `ExerciseHistoryChart` usa cargas e repetições do histórico tradicional para agregar o volume em JavaScript. Os rótulos do eixo usam o mínimo e o máximo dos pontos para carga e volume. As coordenadas intermediárias ficam no desenho e não passam por `volumeText`. O gráfico exclui cargas nulas da série de carga e volume e inclui cargas zero.
+- `formatKg` formata cargas individuais e campos editáveis sem agrupamento nem unidade e devolve texto vazio para `null`. Seu contrato foi preservado, assim como o uso de `formatSet` nos detalhes e as regras de recordes pessoais.
+
+### Regressão e validação local
+
+Em [tests/regression.cjs](../../tests/regression.cjs), a caracterização histórica virou uma regressão para os dois últimos inteiros seguros. Duas novas tabelas cobrem valores comuns, sinal, agrupamento, precisão no limite e compatibilidade para entradas fracionárias e fora da faixa segura. As cinco verificações F05 anteriores de carga, repetições, persistência e reduções foram preservadas.
+
+No Windows com Node 22.21.0 e npm 11.6.2, o recorte F05 com os testes atualizados falhou em dois casos antes da correção e passou nos oito depois. O TAP conta também o subteste de arquivo sem casos correspondentes.
+
+O `npm run check` passou na verificação TypeScript e nos 153 testes da suíte completa (138 Node e 15 Jest, ante 136 Node e 15 Jest no acompanhamento anterior). Uma verificação complementar com as funções reais conferiu os rótulos dos pontos do gráfico com zero e os dois últimos inteiros seguros, além dos totais semanal e por período com volumes ausentes, zero e positivos. A renderização em aparelho não foi testada.
+
+O `npm run check:release` também passou na tipagem e nos 153 testes. O Expo exportou um bundle Hermes para Android e outro para iOS em `.expo-export`. Os avisos foram das APIs experimentais do Node e da precedência de `FORCE_COLOR` sobre `NO_COLOR`.
+
+### Riscos residuais
+
+Multiplicações de carga por repetições e somas de volumes podem exceder `Number.MAX_SAFE_INTEGER` mesmo com entradas individuais válidas. As agregações em ponto flutuante no SQL e em JavaScript podem perder gramas antes da formatação. A apresentação só consegue preservar os dígitos do inteiro seguro que recebe. A representação dos agregados exige uma decisão separada.
