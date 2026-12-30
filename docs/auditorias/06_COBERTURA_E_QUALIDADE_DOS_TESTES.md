@@ -767,3 +767,134 @@ Se o preset mudar, a verificação deve continuar comparando o alvo da solicita�
 
 A etapa de ampliação automatizada do F06 está concluída. O aceite integrado continua pendente até a execução
 do checklist em Android e iOS e o registro das evidências de foco, rolagem e legibilidade.
+
+## Acompanhamento F07 · Regressões de desempenho
+
+### Diagnóstico e guardas automatizadas
+
+O custo sensível ao volume concentra-se no índice do histórico, nos recortes de página e período, nas referências
+por exercício, nas comparações de recordes, nos agregados de atividade e no histórico individual. Uma página curta
+pode exigir uma janela extensa de IDs quando o relógio recua. Os recordes seguem a ordem de registro por ID conforme
+C04, enquanto os cartões seguem a data de encerramento e desempate por ID. A precisão das duas ordens é requisito
+de qualquer otimização futura. [Auditoria de desempenho](04_DESEMPENHO_E_RECURSOS.md) · [Regressão integrada e RD01](04_01_REGRESSAO_DESEMPENHO.md)
+
+| Otimização | Proteção no fluxo normal de qualidade | Medição ou lacuna remanescente |
+| --- | --- | --- |
+| D01 e C04 | Paridade, cancelamento, empates e períodos já cobertos. Novo caso verifica páginas de 30, ausência de perdas ou repetições, escopo das linhas na fronteira SQLite, limite de leituras, recorte de estatísticas e detalhe de sessão pulada de ficha arquivada. | Índice ainda cresce com todo o histórico. Trabalho interno da página com IDs dispersos continua sensível ao RD01. |
+| D02 | A regressão existente já verifica observação antiga, isolamento e confirmação perdida. Agora também verifica que sai do SQLite apenas a linha de referência do substituto. C01 continua protegendo a ocorrência mais recente e o comportamento da nota vazia. | Custo interno da busca de referência rara e latência no aparelho. |
+| D03 e D04 | Cobertura anterior de zero, empates, metas, sequência e recibo A02 preservada. Novo caso compara 12 e 192 sessões, verifica marca, resumo e referência de sequência e limita leituras, escritas e transferência ao treino e à comparação. | As consultas de recorde ainda podem inspecionar muitas marcas antigas dentro do SQLite. |
+| D05 | Testes anteriores cobrem retomada com descanso, cadência inválida e métricas adiadas. Novo caso limita a abertura quente sem sessão ativa a nove leituras, com volume constante após crescimento do histórico e inclusão de fichas arquivadas com exercícios. | Migração, primeira abertura, custo dos agregados no SQLite e renderização em aparelho. |
+| D06 | Casos de integridade, erro e desfazer preservados. Novo caso cresce de cinco para 32 exercícios e exige uma escrita em lote, leituras/escritas constantes e transferência proporcional à sessão. Confere ordem e IDs estáveis das séries. | Custo de ordenar e hidratar muitas séries e etapas na mesma operação. |
+| D07 e D08 | Gráfico e dados funcionais cobertos. D08/C06 verificam frequência das transições do cronômetro com relógio controlado. | A consulta do gráfico individual ainda carrega as séries do período. Montagem, memória, fluidez e segundo plano dependem do aparelho. |
+| D09 a D12 | D09 protege coalescência e recuperação. D10 protege cancelamento e fila. D11 verifica retenção seletiva da referência. D12 protege paridade da busca e tamanho lógico da janela. | Benchmarks manuais medem latência e tamanho do banco. Montagem real, foco e memória retida dependem do runtime nativo. |
+
+As guardas observam os resultados do SQLite real através do adaptador de testes e comparam escopo, número de
+linhas afetadas e comportamento sob crescimento da massa. Usam limites locais à operação e nenhuma asserção sobre
+texto de SQL, representação do plano ou milissegundos. Quatro casos foram acrescentados a `tests/regression.cjs`,
+e o caso D02 existente recebeu a guarda de transferência. O `quality.yml` já passa por `check` ou `check:release`,
+que incluem o arquivo uma vez. Os comandos de cobertura do F04 continuam usando o carregador de módulos inteiros.
+
+No Node 22.21.0, a API pública do SQLite não expõe o contador de passos da máquina virtual por instrução nem
+o callback de progresso. O ensaio RD01 conta, fora da janela medida, as séries tradicionais elegíveis no intervalo
+de IDs definido pelos alvos de cada exercício. Essa contagem representa a entrada da janela de ranqueamento
+no algoritmo atual. O trabalho de buscar a marca anterior, ordenar, fazer joins e visitar páginas fica fora
+desse indicador. Uma alteração que amplie apenas o trabalho interno pode passar nas guardas de CI. O ensaio
+com troca reversível de horários foi mantido para observar esse risco em comparação controlada.
+
+### Reprodução e execução
+
+- `npm run test:performance` executa os quatro casos novos e a regressão D02. Os bancos são sintéticos e isolados. Os casos novos usam conexões em memória fechadas ao terminar.
+- `npm run benchmark:history` mede índice, página e detalhe separadamente em 5.000 sessões e 100.000 séries. A troca de datas entre os IDs 10001 e 14975 realinha a conclusão das séries, traz um ID antigo para a primeira página e cria recuo de relógio na ordem de registro. A massa tem horários empatados, exercícios recorrentes, recordes e sessões puladas sem execução. A terceira fase desfaz a troca. Cada página é comparada ao relatório integral da própria fase.
+- `npm run benchmark` executa também o ensaio 04, com 0, 100, 500, 1.000 e 5.000 sessões, além de uma ficha com 32 exercícios, 2.200 séries, dois circuitos e uma rodada com drop set, rest-pause e super slow. O ensaio 09–12 mede coalescência de rascunhos, espaço de referências, busca e tamanho lógico da janela de reordenação.
+- Guarde a saída de cada execução para comparar revisões. Use os mesmos scripts e fixtures nos dois checkouts compatíveis, confirme a revisão e o indicador de árvore alterada, execute serialmente na mesma máquina e mantenha Node, SQLite, energia e carga de fundo equivalentes. A preparação, os resets e o checkpoint ficam fora da janela de medição. Há sete amostras após um aquecimento nas séries de latência, com mediana e extremos. Sete amostras são insuficientes para relatar p95 com resolução útil. A primeira abertura do ensaio 04 tem uma observação fria.
+- Scripts produzem linhas JSON com identidade do ambiente, volumes, amostras e indicadores aplicáveis. `node docs/auditorias/benchmarks/04.cjs --explain` produz planos para diagnóstico separado. Essa instrumentação pode alterar os tempos.
+
+### Prova de eficácia
+
+Quatro alterações isoladas em cópias temporárias de `src/` e `tests/` foram executadas com os mesmos testes.
+Cada caso passou com o código original e falhou com sua alteração por asserção estrutural.
+
+| Alteração simulada | Asserção que falhou |
+| --- | --- |
+| Tirar o recorte SQL e filtrar a página em JavaScript | Linhas de sessões fora dos IDs solicitados atravessaram o adaptador. |
+| Ler todas as referências e filtrar o mapa após a consulta | A referência do outro exercício também foi transferida. |
+| Materializar todas as marcas antigas durante a finalização | Marcas fora da sessão atual e da comparação foram transferidas. |
+| Trocar a escrita da ordem em lote por uma por exercício | Nenhuma escrita atualizou a ordem do conjunto de exercícios. |
+
+### Roteiro de latência em dispositivo físico
+
+1. Em Android e iOS, instale um build de teste equivalente ao de distribuição e registre revisão, configurações
+   do build, modelo, sistema, condição térmica, bateria, frequência da tela e armazenamento livre. Prepare apenas
+   bases sintéticas, com as mesmas distribuições de IDs e datas entre revisões, e coloque o aparelho em modo avião.
+2. Separe primeira abertura após encerrar o processo de abertura quente. Em cada base, marque início do toque
+   e fim do carregamento visível do histórico, primeira e segunda páginas e detalhe. Com marcadores em build de teste
+   ou traços do sistema, meça também entrada na fila SQLite, início e fim de cada método e primeiro frame com conteúdo.
+   Sem marcadores, use vídeo com taxa de captura registrada e reporte a precisão por frame.
+3. Repita índice, página e detalhe nas bases contígua e intercalada. Alterne a ordem das bases entre rodadas.
+   Confira os cartões, empates, recordes, pulados, arquivadas e retorno à página. Volte rapidamente durante
+   carregamento e verifique quanto tempo outra operação espera na fila. Registre pelo menos um aquecimento e
+   dez amostras por cenário, com mediana, extremos e contagem. Use pelo menos vinte amostras para p95.
+4. Repita conclusão de série, troca, reordenação e finalização em ficha curta e extensa, incluindo circuitos
+   e métodos especiais. Observe tempo até o feedback, fluidez, memória e recuperação após fechar e reabrir durante
+   o descanso. Informe as medições por aparelho e repita o procedimento para cada revisão comparada.
+
+### Resultados de desktop
+
+Windows x64 10.0.26300, Intel Core i7-13620H, Node 22.21.0 e SQLite 3.50.4. Fonte de produção da revisão
+`c679e76383b6`, com os testes e benchmarks F07 na árvore de trabalho. A tabela mostra a rodada isolada
+de `benchmark:history`, com mediana e intervalo em milissegundos.
+
+| Operação | Contíguo | Intercalado | Restaurado | Chamadas e linhas por amostra |
+| --- | ---: | ---: | ---: | --- |
+| Índice | 11,79 [10,54–13,01] | 10,43 [9,91–12,76] | 10,78 [10,20–13,63] | 1 · 5.000 |
+| Página | 63,86 [61,08–66,95] | 187,27 [178,63–212,28] | 63,53 [61,20–73,96] | 2 · 58 / 57 / 58 |
+| Detalhe com resumo | 10,96 [10,50–11,89] | 11,04 [10,53–11,28] | 10,79 [10,58–11,44] | 8 · 39 |
+| Séries elegíveis na janela da página | 560 | 94.120 | 560 | Contagem fora da medição |
+
+O banco ficou em 9.674.752 bytes após o checkpoint. Os limites da página mudaram de 14971–15000 para
+10001–15000 e voltaram ao intervalo inicial. As linhas transferidas pela consulta da página incluem
+as 30 sessões e os recordes, por isso podem diferir entre as fases. A paridade com o relatório integral
+passou nas três fases. Na segunda execução, dentro de `benchmark`, as medianas da página foram
+217,95 → 631,22 → 225,30 ms. O efeito relativo da dispersão apareceu nas duas rodadas, enquanto os
+tempos absolutos variaram na mesma máquina.
+
+O ensaio 04 registrou as seguintes medianas em ms para abrir índice e primeira página juntos e para consultar
+estatísticas de sete dias. A massa e a distribuição de marcas são distintas da reprodução RD01.
+
+| Sessões | Séries | Arquivo SQLite (bytes) | Índice + página (ms / linhas) | Estatísticas (ms / linhas) |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 2.000 | 348.160 | 16,77 / 280 | 14,23 / 48 |
+| 500 | 10.000 | 1.064.960 | 23,99 / 680 | 18,01 / 48 |
+| 1.000 | 20.000 | 1.974.272 | 38,24 / 1.175 | 32,15 / 43 |
+| 5.000 | 100.000 | 9.555.968 | 231,89 / 5.030 | 198,83 / 13 |
+
+Na ficha com 2.200 séries, a reordenação fez 12 chamadas tanto com dois circuitos como ao acrescentar os métodos
+especiais. Transferiu 4.470 e 4.478 linhas e teve medianas de 42,16 e 48,31 ms, respectivamente. Nos
+históricos de 100 a 5.000 sessões, a conclusão tradicional manteve 14 chamadas e 53 linhas, enquanto
+a finalização parcial manteve 13 chamadas e 37 linhas. As medianas de conclusão passaram de 3,91 a 25,15 ms
+e as de finalização de 7,03 a 33,17 ms. A rajada de rascunhos do ensaio 09–12 fez 40 → 2 gravações
+com coalescência e medianas de 52,30 → 3,12 ms. A busca no catálogo fez 381,74 → 72,76 ms
+com indexação e contagens de resultados idênticas. Após 100 finalizações sem mudanças de ficha, o banco
+reteve 100 sessões e zero referências de revisão. A janela de 640 px abrangeu 11 itens, ou 12 com arrasto fixado.
+
+### Custo da suíte e parecer
+
+| Comando | Antes | Depois |
+| --- | ---: | ---: |
+| `npm run test:node` | 138 casos · 4,21 s | 142 casos · 11,03 s |
+| `npm run check` | 138 Node + 27 Jest · 33,70 s | 142 Node + 27 Jest · 99,75 s |
+| `npm run test:performance` | — | 5 casos passaram em três rodadas da versão final |
+| `npm run benchmark` | — | 52,26 s para os três ensaios |
+| `npm run check:release` | — | 142 Node, 27 Jest e bundles Hermes Android/iOS passaram |
+| `npm run coverage` | — | 142 Node e 27 Jest passaram. Cada relatório manteve 20 fontes e gerou HTML, JSON e LCOV. |
+
+Os tempos totais são observações de rodadas locais com carga variável. Na execução de release, os quatro corpos
+novos somaram 0,27 s no relatório do Node. A abertura das ferramentas e o Jest variaram entre as rodadas,
+por isso o delta total observado tem baixa precisão como estimativa do custo das guardas. O consumo de memória
+do conjunto de processos ficou sem medição comparável. Em disco, as fixtures ficam em memória no CI ou em
+diretório temporário nos ensaios manuais. As conexões são fechadas ao fim dos casos e dos benchmarks.
+
+A proteção automatizada e a reprodução local do F07 estão concluídas. A referência de latência em aparelho
+continua pendente para o aceite integrado. O RD01 permanece aberto e reproduzível, com aproximadamente três vezes
+a latência de página e 168 vezes o volume elegível na janela nesta massa. O fluxo de CI existente executa as
+guardas como parte da suíte Node. A validação remota do GitHub Actions está pendente.

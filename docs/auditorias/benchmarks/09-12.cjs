@@ -6,6 +6,7 @@ const { storage } = require('../../../tests/sqlite.cjs');
 const { DraftWrites } = require('../../../src/draftWrites.ts');
 const { exerciseNameKey, findExercises, indexExerciseCatalog } = require('../../../src/workout.ts');
 const { reorderWindow } = require('../../../src/reorderWindow.ts');
+const { environment, timing } = require('./metrics.cjs');
 
 const directory = mkdtempSync(join(tmpdir(), 'anilho-a09-a12-'));
 const path = join(directory, 'synthetic.db');
@@ -13,6 +14,7 @@ const db = new DatabaseSync(path);
 const series = { kg: '10', reps: '8' };
 
 async function main() {
+  console.log(JSON.stringify({ benchmark: '09-12', ...environment(db) }));
   const api = storage(db);
   await api.loadWorkout();
   const insert = db.prepare("INSERT INTO exercise_library(name,nameKey,origin) VALUES (?,?,'local')");
@@ -28,6 +30,7 @@ async function main() {
 
   for (const coalesced of [false, true]) {
     const samples = [];
+    const warmup = [];
     let writes;
     for (let sample = 0; sample < 8; sample++) {
       const scope = 'new:bench-' + sample;
@@ -41,12 +44,12 @@ async function main() {
         };
         return coalesced ? queue.submit(write) : write();
       }));
-      if (sample) samples.push(performance.now() - start);
+      (sample ? samples : warmup).push(performance.now() - start);
       if ((await api.loadPlanDraft(scope)).name !== 'Edição 39') throw new Error('Rascunho final incorreto');
       await api.discardPlanDraft(scope);
     }
     console.log(JSON.stringify({ operation: '40 edições concorrentes', coalesced, writes,
-      median: +samples.sort((a, b) => a - b)[3].toFixed(2) }));
+      ...timing(samples, warmup) }));
   }
 
   for (let i = 0; i < 100; i++) {
@@ -66,16 +69,17 @@ async function main() {
   const terms = ['e', 'ex', 'exercicio', 'sintetico', 'sintetico 2', 'sintetico 22'].map(exerciseNameKey);
   for (const indexed of [false, true]) {
     const samples = [];
+    const warmup = [];
     let matches;
     for (let i = 0; i < 8; i++) {
       const start = performance.now();
       const catalog = indexed ? indexExerciseCatalog(exercises) : undefined;
       matches = terms.map(term => (catalog ? findExercises(catalog, term) :
         exercises.filter(item => exerciseNameKey(item.name).includes(term))).length);
-      if (i) samples.push(performance.now() - start);
+      (i ? samples : warmup).push(performance.now() - start);
     }
     console.log(JSON.stringify({ operation: 'seis buscas em 5000 exercícios', indexed, matches,
-      median: +samples.sort((a, b) => a - b)[3].toFixed(2) }));
+      ...timing(samples, warmup) }));
   }
   const { start, end } = reorderWindow(5000, 96, 240000, 640);
   console.log(JSON.stringify({ operation: 'janela de reordenação', total: 5000, visibleWithOverscan: end - start,

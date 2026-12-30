@@ -3,6 +3,7 @@ const { mkdtempSync, statSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { storage } = require('../../../tests/sqlite.cjs');
+const { environment, timing } = require('./metrics.cjs');
 
 const day = 86400000;
 const now = Date.now();
@@ -45,17 +46,16 @@ let scale;
 const openWorkout = api => (api.loadWorkoutStart ?? api.loadWorkout)();
 async function measure(name, repetitions, action) {
   const samples = [];
+  const warmup = [];
   scope = name;
   for (let i = 0; i <= repetitions; i++) {
     calls = rows = commits = 0;
     const start = performance.now();
     await action();
     const ms = performance.now() - start;
-    if (i || !repetitions) samples.push(ms);
+    (i || !repetitions ? samples : warmup).push(ms);
   }
-  samples.sort((a, b) => a - b);
-  console.log(JSON.stringify({ scale, name, median: +samples[Math.floor(samples.length / 2)].toFixed(2),
-    min: +samples[0].toFixed(2), max: +samples.at(-1).toFixed(2), calls, rows, commits }));
+  console.log(JSON.stringify({ scale, name, ...timing(samples, warmup), calls, rows, commits }));
   scope = undefined;
 }
 
@@ -82,7 +82,7 @@ function seedPlan(exercises, sets, rounds) {
 
 async function main() {
   db = new DatabaseSync(path);
-  console.log(process.version, require('node:os').cpus()[0]?.model, db.prepare('SELECT sqlite_version() AS version').get().version);
+  console.log(JSON.stringify({ benchmark: '04', ...environment(db) }));
   const api = storage(adapter);
   scale = 0;
   await measure('primeira abertura', 0, () => openWorkout(api));
@@ -128,11 +128,24 @@ async function main() {
     await active(api, ids, 7);
   }
   db.close();
-  db = new DatabaseSync(join(directory, 'extensive.db'));
+  const extensivePath = join(directory, 'extensive.db');
+  db = new DatabaseSync(extensivePath);
   const extensive = storage(adapter);
   scale = 'extensa';
   await extensive.loadWorkout();
-  await active(extensive, seedPlan(32, 50, 100), 7, true);
+  const extensiveIds = seedPlan(32, 50, 100);
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  console.log(JSON.stringify({ scale, bytes: statSync(extensivePath).size }));
+  await active(extensive, extensiveIds, 7, true);
+  scale = 'extensa com métodos';
+  db.exec(`
+    INSERT INTO plan_drop(planId,exercise,step,grams,reps) VALUES (1,29,1,8000,8),(1,29,2,6000,8);
+    UPDATE plan_exercise SET restPauseSeconds=20, restPauseBlocks=2 WHERE planId=1 AND position=30;
+    UPDATE plan_exercise SET tempo='{"descent":3,"bottomPause":0,"ascent":2,"topPause":0}' WHERE planId=1 AND position=31;
+    PRAGMA wal_checkpoint(TRUNCATE);
+  `);
+  console.log(JSON.stringify({ scale, bytes: statSync(extensivePath).size }));
+  await active(extensive, extensiveIds, 7, true);
   if (explain) for (const [key, details] of plans) console.log(JSON.stringify({ query: key, details }));
 }
 
@@ -143,18 +156,17 @@ async function active(api, ids, repetitions, extensive = false) {
   async function sample(name, action, reset) {
     if (!reset) return measure(name, repetitions, action);
     const samples = [];
+    const warmup = [];
     for (let i = 0; i <= repetitions; i++) {
       await reset();
       calls = rows = commits = 0;
       scope = name;
       const start = performance.now();
       await action();
-      if (i) samples.push(performance.now() - start);
+      (i ? samples : warmup).push(performance.now() - start);
       scope = undefined;
     }
-    samples.sort((a,b) => a-b);
-    console.log(JSON.stringify({ scale, name, median: +samples[Math.floor(samples.length/2)].toFixed(2),
-      min: +samples[0].toFixed(2), max: +samples.at(-1).toFixed(2), calls, rows, commits }));
+    console.log(JSON.stringify({ scale, name, ...timing(samples, warmup), calls, rows, commits }));
   }
   const clear = () => db.exec('DELETE FROM session WHERE endedAt IS NULL OR startedAt >= ' + (now-1000));
   await sample('iniciar', async () => { session = await api.startWorkout(1); }, clear);

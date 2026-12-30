@@ -9,17 +9,29 @@ function comparisonModules() {
   return modules;
 }
 
-function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, afterCommit, beforeCheck } = {}) {
+function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, afterCommit, beforeCheck, onQuery } = {}) {
   const adapter = {
     isInTransactionAsync: () => { beforeCheck?.(); return db.isTransaction; },
-    execAsync: sql => db.exec(sql),
+    execAsync(sql) {
+      db.exec(sql);
+      onQuery?.({ kind: 'exec', sql });
+    },
     runAsync(sql, ...args) {
       beforeRun?.(sql);
       const { changes, lastInsertRowid } = db.prepare(sql).run(...args);
+      onQuery?.({ kind: 'write', sql, args, changes });
       return { changes, lastInsertRowId: lastInsertRowid };
     },
-    getFirstAsync: (sql, ...args) => db.prepare(sql).get(...args) ?? null,
-    getAllAsync: (sql, ...args) => db.prepare(sql).all(...args),
+    getFirstAsync(sql, ...args) {
+      const value = db.prepare(sql).get(...args) ?? null;
+      onQuery?.({ kind: 'read', sql, args, rows: value ? [value] : [] });
+      return value;
+    },
+    getAllAsync(sql, ...args) {
+      const rows = db.prepare(sql).all(...args);
+      onQuery?.({ kind: 'read', sql, args, rows });
+      return rows;
+    },
     async withTransactionAsync(task) {
       if (stopAt && db.prepare('PRAGMA user_version').get().user_version === stopAt)
         throw new Error('fixture ready');

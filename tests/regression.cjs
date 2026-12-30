@@ -5,6 +5,7 @@ const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { storage, comparisonModules } = require('./sqlite.cjs');
+const { seedHistory, extendHistory, interleaveHistory, rankingInputs, firstId } = require('./history-fixture.cjs');
 const { loadSource } = require('./load-source.cjs');
 const workout = require('../src/workout.ts');
 const { calendarFrequency, dayStart, periodTotals, volumeText } = require('../src/progress.ts');
@@ -747,16 +748,162 @@ test('D02 troca recupera apenas a referência antiga do substituto após perder 
   const active = await api.startWorkout(1);
   const reference = (await api.loadPrevious(active.id)).get(2);
   let loseConfirmation = true;
-  const reopened = f.open({ afterCommit() {
+  const queries = [];
+  const reopened = f.open({ onQuery: query => queries.push(query), afterCommit() {
     if (!loseConfirmation) return;
     loseConfirmation = false;
     throw new Error('confirmação perdida');
   } });
   const result = await reopened.replaceExercise(active.id, 0, 3);
+  const references = queries.filter(query => query.kind === 'read' &&
+    query.rows.some(row => Object.hasOwn(row, 'note') && !Object.hasOwn(row, 'position')));
+  assert.equal(references.length, 1);
+  assert.deepEqual(references[0].rows.map(row => row.libraryId), [3]);
   assert.deepEqual([...result.previous], [[3, { grams: 6000, reps: 8, note: 'Referência antiga' }]]);
   assert.deepEqual(await reopened.loadPrevious(active.id), new Map([[2, reference], ...result.previous]));
   assert.equal(result.session.exercises[0].libraryId, 3);
   f.check();
+});
+
+async function performanceFixture(t, count) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2030, 0, 1) });
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const queries = [];
+  const api = storage(db, { onQuery: query => queries.push(query) });
+  await api.loadWorkoutStart();
+  seedHistory(db, count);
+  return { db, api, queries, async measure(action) {
+    queries.length = 0;
+    const value = await action();
+    const reads = queries.filter(query => query.kind === 'read');
+    const writes = queries.filter(query => query.kind === 'write');
+    return { value, reads, writes, rows: reads.flatMap(query => query.rows) };
+  } };
+}
+
+test('F07 D01 página mantém escopo e paridade com IDs intercalados (RD01)', async t => {
+  const count = 96;
+  const { db, api, measure } = await performanceFixture(t, count);
+  assert.equal(api.historyPageSize, 30);
+  await api.archivePlan(1);
+  const index = await api.listHistoryIndex();
+  const contiguous = rankingInputs(db, index.slice(0, 30).map(row => row.id));
+  interleaveHistory(db, count);
+  const scattered = await api.listHistoryIndex();
+  const ids = scattered.map(row => row.id);
+  assert.equal(ids.length, count);
+  assert.deepEqual([...ids].sort((a, b) => a - b), Array.from({ length: count }, (_, i) => firstId + i));
+  assert.deepEqual(scattered, [...scattered].sort((a, b) => b.endedAt - a.endedAt || b.id - a.id));
+  assert.ok(scattered.some(row => !row.registered));
+  assert.ok(ids.slice(0, 30).includes(firstId));
+  assert.ok(rankingInputs(db, ids.slice(0, 30)) > 2 * contiguous);
+  const full = await api.listHistory();
+  const pages = [];
+  for (let offset = 0; offset < count; offset += api.historyPageSize) {
+    const requested = ids.slice(offset, offset + api.historyPageSize);
+    const page = await measure(() => api.loadHistoryPage(requested));
+    assert.deepEqual(page.value.map(row => row.id), requested);
+    assert.ok(page.reads.length <= 2);
+    assert.equal(page.writes.length, 0);
+    const requestedIds = new Set(requested);
+    assert.ok(page.rows.every(row => requestedIds.has(row.sessionId ?? row.id)));
+    pages.push(...page.value);
+  }
+  assert.deepEqual(pages, full.map(({ previous, increases, ...row }) => row));
+  assert.ok(pages.some(row => row.records.length > 0));
+  const skipped = scattered.find(row => !row.registered);
+  const detail = await api.loadHistoryDetail(skipped.id);
+  assert.equal(detail.entry.registered, 0);
+  assert.ok(detail.session.exercises.some(exercise => exercise.skipped));
+  const start = scattered[5].endedAt;
+  const end = scattered[0].endedAt;
+  const stats = await measure(() => api.loadStatistics({ start, end }));
+  assert.deepEqual(stats.value.reports, pages.filter(row => row.registered && row.endedAt >= start && row.endedAt < end));
+  assert.ok(stats.reads.length <= 4);
+  assert.equal(stats.writes.length, 0);
+  const period = new Set(stats.value.reports.map(report => report.id));
+  assert.ok(stats.rows.filter(row => Object.hasOwn(row, 'sessionId') || Object.hasOwn(row, 'endedAt'))
+    .every(row => period.has(row.sessionId ?? row.id)));
+});
+
+test('F07 D03/D04 concluir e finalizar mantêm a transferência limitada sob crescimento do histórico', async t => {
+  const { db, api, measure } = await performanceFixture(t, 12);
+  async function run(kg, expectedRecord) {
+    const session = await api.startWorkout(1);
+    const completion = await measure(() => api.saveSet(session.id, session.sets[0].id, input(kg), true));
+    assert.equal(completion.value.personalRecord, expectedRecord);
+    const finish = await measure(() => api.finishWorkout(session.id, 'partial'));
+    const { objectives, last, ...summary } = finish.value;
+    assert.deepEqual({ ...last }, { planId: session.planId, objectiveId: null });
+    assert.equal(summary.records.length, Number(expectedRecord));
+    assert.deepEqual(summary, (await api.loadHistoryDetail(session.id)).entry);
+    const allowedIds = new Set([session.id, summary.previous.id]);
+    for (const operation of [completion, finish]) {
+      assert.ok(operation.rows.every(row => row.sessionId === undefined || allowedIds.has(row.sessionId)),
+        'histórico de marcas transferido para JavaScript');
+      assert.ok(operation.rows.length <= 80, 'transferência além da sessão e da comparação');
+    }
+    db.prepare('DELETE FROM session WHERE id=?').run(session.id);
+    return [completion, finish].map(operation => [operation.reads.length, operation.writes.length]);
+  }
+  const small = await run('0', false);
+  extendHistory(db, 12, 192);
+  assert.deepEqual(await run('0', false), small);
+  assert.deepEqual(await run('30', true), small);
+});
+
+test('F07 D05 abertura quente limita consultas e transfere apenas fichas ativas', async t => {
+  const { db, api, measure } = await performanceFixture(t, 12);
+  const open = () => measure(api.loadWorkoutStart);
+  const small = await open();
+  extendHistory(db, 12, 192);
+  db.exec(`
+    WITH RECURSIVE ids(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM ids WHERE i<50)
+    INSERT INTO plan(id,name,division,objective,archivedAt)
+      SELECT i,'Arquivada ' || i,'','',123 FROM ids;
+    INSERT INTO plan_exercise(planId,position,id,name,detail,rest,libraryId)
+      SELECT p.id,e.position,e.id,e.name,e.detail,e.rest,e.libraryId
+      FROM plan p CROSS JOIN plan_exercise e WHERE p.archivedAt IS NOT NULL AND e.planId=1;
+    INSERT INTO plan_set(planId,exercise,number,grams,reps)
+      SELECT p.id,s.exercise,s.number,s.grams,s.reps
+      FROM plan p CROSS JOIN plan_set s WHERE p.archivedAt IS NOT NULL AND s.planId=1;
+  `);
+  const large = await open();
+  assert.deepEqual(large.value.plans, small.value.plans);
+  assert.deepEqual(large.value.activity.map(row => [row.planId, row.duration, row.completed]), [[1, 0, 0]]);
+  assert.equal(large.writes.length, 0);
+  assert.equal(large.reads.length, small.reads.length);
+  assert.ok(large.reads.length <= 9);
+  assert.equal(large.rows.length, small.rows.length);
+});
+
+test('F07 D06 hidratação e reordenação mantêm operações em lote em ficha extensa', async t => {
+  const { db, api, measure } = await performanceFixture(t, 12);
+  async function reorder() {
+    const session = await api.startWorkout(1);
+    const ids = session.exercises.map(row => row.id).reverse();
+    const result = await measure(() => api.reorderExercises(session.id, ids));
+    assert.deepEqual(result.value.exercises.map(row => row.id), ids);
+    assert.deepEqual(result.value.sets.map(row => row.id).sort((a, b) => a - b), session.sets.map(row => row.id));
+    const batch = result.writes.filter(query => query.changes === ids.length);
+    assert.equal(batch.length, 1, 'atualização da ordem em lote');
+    assert.ok(result.rows.length <= 2 * (session.sets.length + ids.length) + 8);
+    db.prepare('DELETE FROM session WHERE id=?').run(session.id);
+    return [result.reads.length, result.writes.length];
+  }
+  const small = await reorder();
+  db.exec(`
+    WITH RECURSIVE positions(i) AS (SELECT 5 UNION ALL SELECT i+1 FROM positions WHERE i<31)
+    INSERT INTO plan_exercise(planId,position,id,name,detail,rest,libraryId)
+      SELECT 1,i,'ext-' || i,p.name,'',60,p.libraryId FROM positions
+      CROSS JOIN plan_exercise p WHERE p.planId=1 AND p.position=0;
+    INSERT INTO plan_set(planId,exercise,number,grams,reps)
+      SELECT 1,position,n,10000,8 FROM plan_exercise CROSS JOIN
+      (SELECT 1 n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)
+      WHERE planId=1 AND position>=5;
+  `);
+  assert.deepEqual(await reorder(), small);
 });
 
 test('D04 resumo preserva a comparação da ficha e o recorde entre fichas', async t => {
