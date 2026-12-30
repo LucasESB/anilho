@@ -102,6 +102,8 @@
 - Durante o desenvolvimento, restrinja o escopo com `node --test --test-name-pattern=A02 tests/skip.cjs tests/regression.cjs` (troque o ID conforme o caso) ou `npm run test:ui -- workout-recovery` para o arquivo de recuperação do F02.
 - `npm test` executa Node e Jest. Rode `npm run check` após alterações relevantes de código ou testes para verificar também os tipos.
 - `npm run check:export` exporta os bundles de Android e iOS para `.expo-export`. Rode `npm run check:release` antes de publicar e após mudanças que afetem o empacotamento. Esse comando executa `check` seguido de `check:export`.
+- `npm run coverage:node` e `npm run coverage:ui` geram relatórios em `coverage/node` e `coverage/ui`. `npm run coverage` roda as duas medições. Os relatórios incluem HTML, JSON e LCOV. Os comandos de checagem habituais continuam sem instrumentação.
+- Inclua `App.tsx`, `index.ts` e os módulos `.ts` e `.tsx` de `src/` nos relatórios. No Node, use `loadSource` para executar módulos inteiros com dependências simuladas e estado isolado. Recortes textuais ficam sem contadores. Preserve os arquivos com zero execuções e mantenha os resultados das duas suítes separados. Ao mudar o carregador ou o transformador, repita a prova de mapeamento no acompanhamento F04 da auditoria 06.
 - Preserve os testes de domínio e de interface. Ao corrigir um defeito, adicione um teste de regressão quando houver infraestrutura adequada. Não enfraqueça testes para fazê-los passar. Informe falhas e validações não executadas e mantenha os testes em aparelho para comportamentos nativos.
 
 ## Testes de interface

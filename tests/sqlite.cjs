@@ -1,13 +1,10 @@
-const { readFileSync } = require('node:fs');
-const ts = require('typescript');
+const { loadSource } = require('./load-source.cjs');
 const workout = require('../src/workout.ts');
 
 function comparisonModules() {
   const modules = { './workout': workout };
   for (const name of ['planEditor', 'planChanges']) {
-    const source = readFileSync(require.resolve('../src/' + name + '.ts'), 'utf8');
-    const code = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
-    new Function('require', 'exports', code)(key => modules[key], modules['./' + name] = {});
+    modules['./' + name] = loadSource(require.resolve('../src/' + name + '.ts'), key => modules[key]);
   }
   return modules;
 }
@@ -38,14 +35,8 @@ function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, af
     'expo-sqlite': { openDatabaseAsync: () => adapter },
     '@react-native-async-storage/async-storage': { getItem: () => prototypeData },
   };
-  const persisted = readFileSync(require.resolve('../src/persisted.ts'), 'utf8');
-  const persistedCode = ts.transpile(persisted, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
-  new Function('require', 'exports', persistedCode)(key => modules[key], modules['./persisted'] = {});
-  const source = readFileSync(require.resolve('../src/storage.ts'), 'utf8');
-  const code = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
-  const api = {};
-  new Function('require', 'exports', code)(name => modules[name], api);
-  return api;
+  modules['./persisted'] = loadSource(require.resolve('../src/persisted.ts'), name => modules[name]);
+  return loadSource(require.resolve('../src/storage.ts'), name => modules[name]);
 }
 
 module.exports = { storage, comparisonModules };

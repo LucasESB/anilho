@@ -5,6 +5,7 @@ const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { storage, comparisonModules } = require('./sqlite.cjs');
+const { loadSource } = require('./load-source.cjs');
 const workout = require('../src/workout.ts');
 const { calendarFrequency, dayStart, periodTotals, volumeText } = require('../src/progress.ts');
 const { spokenDuration, watchRestDeadline } = require('../src/restClock.ts');
@@ -14,9 +15,6 @@ const { Operations } = require('../src/operations.ts');
 const { previewPlan } = comparisonModules()['./planChanges'];
 
 function reviewScreen(review, selection) {
-  const ts = require('typescript');
-  const source = readFileSync(require.resolve('../src/PlanReview.tsx'), 'utf8');
-  const code = ts.transpile(source, {module:ts.ModuleKind.CommonJS, jsx:ts.JsxEmit.ReactJSX});
   const render = (type, props) => typeof type === 'function' ? type(props) : {type, ...props};
   let firstState = true;
   const modules = {
@@ -31,8 +29,7 @@ function reviewScreen(review, selection) {
     './theme':{colors:{}, fonts:{}, radius:{}, size:{}},
     './workout':workout, './planChanges':{previewPlan}, './storage':{},
   };
-  const exports = {};
-  new Function('require', 'exports', code)(name => modules[name], exports);
+  const exports = loadSource(require.resolve('../src/PlanReview.tsx'), name => modules[name]);
   return exports.PlanReview({selection, busy:false});
 }
 
@@ -1069,12 +1066,8 @@ test('E10 tempo falado usa unidades e plural em vez de separar os dígitos', () 
 
 test('C06 cronômetro renderiza zero ao vencer e mantém os valores correndo e pausado', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
-  const ts = require('typescript');
-  const source = readFileSync(require.resolve('../src/RestTimer.tsx'), 'utf8');
-  const code = ts.transpile(source, {module:ts.ModuleKind.CommonJS, jsx:ts.JsxEmit.ReactJSX});
   const element = (type, props) => ({type, ...props});
-  const exports = {};
-  new Function('exports', 'require', code)(exports, name => {
+  const exports = loadSource(require.resolve('../src/RestTimer.tsx'), name => {
     if (name === 'react/jsx-runtime') return {jsx:element, jsxs:element};
     if (name === 'react') return {useState:value => [value, () => {}], useEffect:() => {}};
     if (name === 'react-native') return {

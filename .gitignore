@@ -11,7 +11,7 @@ dist/
 .cache/
 .metro-cache/
 .metro-health-check*
-coverage/
+/coverage/
 *.log
 
 # Compilação e configuração nativa local

@@ -546,3 +546,113 @@ O `npm run check:release` também passou na tipagem e nos 153 testes. O Expo exp
 ### Riscos residuais
 
 Multiplicações de carga por repetições e somas de volumes podem exceder `Number.MAX_SAFE_INTEGER` mesmo com entradas individuais válidas. As agregações em ponto flutuante no SQL e em JavaScript podem perder gramas antes da formatação. A apresentação só consegue preservar os dígitos do inteiro seguro que recebe. A representação dos agregados exige uma decisão separada.
+
+## Acompanhamento F04 · Cobertura das fontes TypeScript
+
+### Diagnóstico e escolha
+
+No Windows com Node 22.21.0, `node --experimental-test-coverage --test --test-name-pattern=F05 tests/skip.cjs tests/regression.cjs` passou e listou só `regression.cjs`, `skip.cjs` e `sqlite.cjs`. Nem os módulos TS carregados com `require` apareceram nesse relatório. O carregador SQLite transpilava módulos inteiros com TypeScript, sem mapa associado ao código, e avaliava o JavaScript anônimo com `new Function`. O mesmo ocorria em duas fixtures TSX. Três outras fixtures compilavam apenas trechos de `App.tsx`, `src/ui.tsx` e `src/ExerciseHistoryChart.tsx`, com posições reiniciadas e dependências diferentes das de produção.
+
+| Ferramenta | Avaliação |
+| --- | --- |
+| Cobertura nativa do Node | Tem baixo custo e oferece cobertura de linhas, funções e ramos V8. O resultado reproduzido em 22.21 omitiu os TS e exigiria mudanças no carregamento para fornecer scripts nomeados, além de inventário explícito para os arquivos ausentes. [Node 22](https://nodejs.org/docs/latest-v22.x/api/test.html#collecting-code-coverage) |
+| c8 | Tem relatórios Istanbul, suporte a source maps e inclusão de arquivos com zero via `--all`. Ainda precisaria vincular os módulos avaliados dinamicamente à fonte e tratar os recortes. Os contadores V8 refletem intervalos de execução de JavaScript, inclusive após transformação. [c8](https://github.com/bcoe/c8) |
+| Istanbul após a transpilação TS | Permite associar código executável e arquivos originais via source maps, mas pode contar ramos e instruções introduzidos pela transformação. Instrumentar a árvore original antes de executar o JavaScript evita essa dependência no Node. [istanbul-lib-instrument](https://github.com/istanbuljs/istanbuljs/tree/main/packages/istanbul-lib-instrument) |
+| Jest com Babel | O preset Expo já transforma TS e TSX no Jest. O provedor Babel usa Istanbul e `collectCoverageFrom` prepara os arquivos não carregados. A exportação Expo continua no pipeline Metro/Hermes sem esses contadores. [Configuração do Jest](https://jestjs.io/docs/configuration#collectcoveragefrom-array) |
+
+### Implementação e escopo
+
+- **Node.** Um preload restrito ao comando de cobertura intercepta os carregamentos de produção usando `registerHooks`. `loadSource` usa a mesma instrumentação para os módulos inteiros executados pelas fixtures. O Istanbul lê TS/TSX e grava os intervalos da fonte antes de o Node remover tipos ou o TypeScript transpilar os módulos das fixtures. A avaliação de cada fábrica cria uma instância nova, mantendo o banco, as opções de falha, a fila de operações e as migrações por fixture. O cache guarda somente a fábrica compilada por arquivo e processo. Os workers escrevem seus contadores em diretório temporário por execução. O processo pai agrega por caminho absoluto e inclui o mapa zerado das fontes ausentes.
+- **Jest.** O preset Expo mantém as transformações e os mocks existentes. A coleta explícita usa `babel` e os mapas do transformador. As exportações reais carregadas por `jest.requireActual` podem executar inicializadores. Uma chamada ao mock de `saveSet` cobre o ponto de chamada do App, enquanto o corpo de `src/storage.ts` fica descoberto no Jest.
+- **Denominador.** Ambas as medições incluem `App.tsx`, `index.ts` e todos os `.ts` e `.tsx` de `src/` (20 arquivos nesta rodada). Declarações `.d.ts`, configurações, testes, recortes, scripts de medição, fixtures, mocks, dependências externas, arquivos nativos e ativos não são código de produção TS/TSX executável desse conjunto. `index.ts` aparece com zero nas duas suítes. `App.tsx`, `ui.tsx` e `ExerciseHistoryChart.tsx` têm mapa completo com zero no Node. O resultado dos recortes é válido como teste, mas sua execução textual isolada fica sem medição confiável. Os módulos inteiros desses três arquivos entram normalmente no Jest.
+- **Dependências.** `istanbul-lib-coverage@3.2.2`, `istanbul-lib-instrument@6.0.3`, `istanbul-lib-report@3.0.1` e `istanbul-reports@3.2.0` passaram de transitivas do Jest a dependências de desenvolvimento diretas, sem versões ou pacotes adicionais na árvore resolvida.
+- **Saídas.** `npm run coverage:node` e `npm run coverage:ui` geram resumo por arquivo, `index.html`, `coverage-final.json` e `lcov.info` em `coverage/node` e `coverage/ui`. `npm run coverage` executa os dois comandos. Os relatórios ficam fora do Git. Os números de cada relatório têm seu próprio denominador. Mesmo quando os mapas coincidem nesta revisão, a compatibilidade após mudanças nos transformadores não é garantida. Os relatórios ficam separados para preservar a leitura por camada, sem total consolidado.
+
+### Evidência de mapeamento
+
+O verificador confere os 20 caminhos originais, os limites dos intervalos de linhas e colunas e os contadores abaixo diretamente no JSON. O `else` implícito de um `if` pode ter contador sem posição própria. A métrica de ramos inclui alternativas de `if`, ternários e avaliação de operandos lógicos de acordo com o Istanbul. Ela não demonstra todas as combinações de condições.
+
+O resumo do terminal aponta linhas descobertas. O HTML mostra as marcações sobre o código, inclusive funções e ramos pendentes. Para consultar os dados brutos, use `statementMap`, `fnMap` e `branchMap` com os respectivos contadores `s`, `f` e `b` do JSON. O LCOV fornece as entradas `DA`, `FNDA` e `BRDA` por arquivo.
+
+| Fonte e ponto original | Completa | Restrita |
+| --- | ---: | ---: |
+| Node · `workout.ts:358` · função `parseSet` | 678 | 103 |
+| Node · `workout.ts:351` · ramos de carga inválida e restante do fluxo (F05) | 57 / 1130 | 54 / 102 |
+| Node · `progress.ts:20–21` · `volumeText` e ramos de inteiro seguro | 24 (5 / 19) | 24 (5 / 19) |
+| Node · `storage.ts:1269` e `:1300` · função `saveSet` e instrução de atualização SQLite | 210 / 198 | 9 / 5 |
+| Node · `storage.ts:390` · conferência do recibo após falha de transação (A02) | 36 | 0 |
+| Node · `progress.ts:39` · função `calendarFrequency` | 4 | 0 |
+| Node · `progress.ts:58` · função `weeklyTotals` | 0 | 0 |
+| Jest · `App.tsx:2949` e `:2965` · função `submit` e chamada de conclusão (F02) | 18 / 15 | 1 / 1 |
+| Jest · `App.tsx:2955` · feedback de entrada inválida (F02) | 2 | 0 |
+| Jest · `storage.ts:1269` · função real `saveSet` | 0 | 0 |
+
+Para repetir no terminal, salve os JSONs completos antes de gerar o recorte Node, que substitui `coverage/node`.
+
+```text
+npm run coverage
+node -e "const fs=require('node:fs');fs.mkdirSync('.cache/f04',{recursive:true});fs.copyFileSync('coverage/node/coverage-final.json','.cache/f04/node-full.json')"
+npm run coverage:node -- --test-name-pattern=F05
+npm run coverage:ui -- --testNamePattern "conclui uma série pré-preenchida" --coverageDirectory .cache/f04/ui-one-tap
+node tests/coverage-tools/verify.cjs .cache/f04/node-full.json coverage/node/coverage-final.json coverage/ui/coverage-final.json .cache/f04/ui-one-tap/coverage-final.json
+```
+
+### Resultados
+
+Percentuais por suíte. O traço indica que o arquivo não tem itens naquela métrica, por exemplo funções em `index.ts`.
+
+| Arquivo | Node linhas | Node funções | Node ramos | Node instruções | Jest linhas | Jest funções | Jest ramos | Jest instruções |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Total | 36,45 | 27,30 | 28,33 | 34,77 | 19,35 | 12,02 | 17,39 | 17,33 |
+| `App.tsx` | 0 | 0 | 0 | 0 | 28,57 | 13,65 | 25,18 | 25,29 |
+| `index.ts` | 0 | — | — | 0 | 0 | — | — | 0 |
+| `CadenceGuide.tsx` | 0 | 0 | 0 | 0 | 7,40 | 0 | 0 | 6,25 |
+| `ExerciseHistoryChart.tsx` | 0 | 0 | 0 | 0 | 4,65 | 0 | 0 | 3,70 |
+| `PlanReview.tsx` | 69,69 | 44,82 | 60,39 | 56,32 | 1,51 | 0 | 0 | 1,14 |
+| `ProgressViews.tsx` | 0 | 0 | 0 | 0 | 6,34 | 0 | 0 | 5,33 |
+| `ReorderList.tsx` | 0 | 0 | 0 | 0 | 1,26 | 0 | 0 | 1,11 |
+| `RestTimer.tsx` | 46,87 | 14,28 | 58,46 | 42,10 | 21,87 | 21,42 | 6,15 | 23,68 |
+| `draftWrites.ts` | 100 | 100 | 100 | 100 | 0 | 0 | 0 | 0 |
+| `operations.ts` | 100 | 100 | 87,50 | 97,87 | 86,11 | 50 | 62,50 | 76,59 |
+| `persisted.ts` | 100 | 100 | 96,22 | 92,52 | 0 | 0 | 0 | 0 |
+| `planChanges.ts` | 98,92 | 100 | 92,72 | 94,61 | 0 | 0 | 0 | 0 |
+| `planEditor.ts` | 10,71 | 25 | 9,30 | 8,33 | 0 | 0 | 0 | 0 |
+| `progress.ts` | 50 | 66,66 | 48,38 | 48 | 0 | 0 | 0 | 0 |
+| `reorderWindow.ts` | 100 | 100 | 50 | 100 | 0 | 0 | 0 | 0 |
+| `restClock.ts` | 100 | 100 | 95,45 | 100 | 0 | 0 | 0 | 0 |
+| `storage.ts` | 92,67 | 91,56 | 80,99 | 89,63 | 1,64 | 0,40 | 0 | 1,33 |
+| `theme.ts` | 0 | — | — | 0 | 100 | — | — | 100 |
+| `ui.tsx` | 0 | 0 | 0 | 0 | 73,25 | 60,46 | 58,62 | 64,48 |
+| `workout.ts` | 85,92 | 84,37 | 76,60 | 80,22 | 30,37 | 35,93 | 27,52 | 28,81 |
+
+### Lacunas por impacto
+
+1. **Treino ativo e retomada.** As interações exercitam registro e recuperação no F02. Cronômetro, navegação por etapas de métodos especiais e finalização parcial ainda têm caminhos de interface descobertos. A retomada real em modo avião e após encerramento depende de aparelho.
+2. **Edição de ficha e revisão.** Resize de séries, configurações anteriores, reordenação e revisão no resumo têm pouca cobertura de interação. Falhas nesses caminhos podem perder metas ou alterar o próximo treino.
+3. **Persistência e organização.** Priorizar os ramos descobertos de transações e comandos que mudam dados locais, inclusive classificação, duração de descanso de extras e operações de fichas. O F03 já protege arquivamento, restauração e sequência na camada SQLite.
+4. **Histórico e progresso.** O gráfico real, o calendário renderizado e os totais semanais têm pouco exercício. Os testes de recortes e de agregação já existentes cobrem apenas parte desses caminhos.
+
+### Execução e reprodutibilidade
+
+Tempos de parede em uma sequência de execuções no Windows com Node 22.21.0 e npm 11.6.2. O Jest variou de 25,56 s a 74,98 s nos comandos completos com cobertura, incluindo transformação e geração dos relatórios. A soma de execuções isoladas com estados de cache diferentes não estima o tempo do comando conjunto.
+
+| Comando | Parede | Testes aprovados |
+| --- | ---: | ---: |
+| `npm test` | 48,70 s | 138 Node e 15 Jest |
+| `npm run check` | 38,21 s | 138 Node e 15 Jest, com tipagem |
+| `npm run coverage:node` | 27,43 s | 138 Node |
+| `npm run coverage:ui` | 80,82 s | 15 Jest |
+| `npm run coverage` | 57,42 s | 138 Node e 15 Jest |
+| `npm run check:release` | 147,31 s | 138 Node e 15 Jest, com tipagem e exportação |
+
+Na comparação dos JSONs das rodadas isoladas com os do comando conjunto, mapas e contadores foram idênticos em ambas as suítes. HTML, JSON e LCOV foram recriados no diretório de cada suíte. Os comandos de cobertura terminaram sem timeouts ou avisos de recursos pendentes e não precisaram de retries nem prazos maiores no Jest. A automação rápida do F08 continua executando as verificações habituais.
+
+O recorte F05 passou nos oito casos selecionados e o TAP contou também o arquivo sem casos correspondentes. O recorte Jest passou em um caso e pulou 14. O verificador passou com os dois recortes e os relatórios completos. O Expo exportou os bundles Hermes Android e iOS, e a busca por `__coverage__` nos dois bundles retornou zero ocorrências.
+
+Uma rodada extra de `npm test` e `npm run coverage` mediu o pico de memória residente com `process.resourceUsage().maxRSS` por processo. O maior worker Node passou de 156 MiB para 227 MiB. O processo do Jest passou de 504 MiB para 770 MiB. São picos individuais, sem soma entre processos concorrentes. As duas rodadas passaram. O aumento de cerca de 46% nos workers Node e 53% no Jest justifica manter a medição sob demanda, especialmente em máquinas com menos memória.
+
+### Limites e parecer
+
+Os caminhos de fontes e diretórios temporários usam APIs do Node e seguem o separador da plataforma. O JSON registra caminhos absolutos locais e o LCOV usa caminhos relativos com o separador do sistema. A validação foi feita no Windows. O WSL devolveu acesso negado e o serviço Docker Linux estava indisponível neste ambiente. A geração em Linux continua sem verificação local. As asserções de mapeamento devem ser repetidas ao mudar o Node, o TypeScript ou o preset Expo.
+
+O F04 pode ser encerrado quanto à atribuição e à reprodução da cobertura das fontes TS/TSX. Recortes textuais seguem como evidência específica dos cenários, sem atribuição aos arquivos inteiros. A cobertura das verificações nativas em aparelho pertence ao F01 e às validações funcionais. A expansão dos cenários com baixa proteção pode seguir a priorização acima.
