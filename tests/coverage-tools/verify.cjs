@@ -92,6 +92,15 @@ for (const data of [ui, oneTap]) {
 statement(ui, 'App.tsx', 'setError({ field, message: validation });', true);
 statement(oneTap, 'App.tsx', 'setError({ field, message: validation });', false);
 
-for (const [data, file] of [[node, 'App.tsx'], [node, 'src/ExerciseHistoryChart.tsx'], [ui, 'index.ts']]) {
+for (const [data, hit] of [[node, true], [f05, false]]) {
+  fn(data, 'src/ExerciseHistoryChart.tsx', 'export function historyPoints(', 'historyPoints', hit);
+  fn(data, 'src/ui.tsx', 'export function scheduleTransitionFocus(', 'scheduleTransitionFocus', hit);
+}
+fn(node, 'src/ExerciseHistoryChart.tsx', 'export function ExerciseHistoryChart(', 'ExerciseHistoryChart', false);
+fn(node, 'src/ui.tsx', 'export function useTransitionFocus(', 'useTransitionFocus', false);
+branch(node, 'src/ExerciseHistoryChart.tsx', "if (!sets.length || (metric !== 'reps' && !loaded.length))", [true, true]);
+branch(node, 'src/ui.tsx', 'if (!current) return;', [true, true]);
+
+for (const [data, file] of [[node, 'App.tsx'], [ui, 'index.ts']]) {
   assert.ok(Object.values(data[join(root, file)].s).every(count => count === 0), file);
 }

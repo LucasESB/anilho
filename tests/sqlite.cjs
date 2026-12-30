@@ -1,3 +1,4 @@
+const { DatabaseSync } = require('node:sqlite');
 const { loadSource } = require('./load-source.cjs');
 const workout = require('../src/workout.ts');
 
@@ -51,4 +52,10 @@ function storage(db, { prototypeData = null, stopAt, beforeRun, beforeCommit, af
   return loadSource(require.resolve('../src/storage.ts'), name => modules[name]);
 }
 
-module.exports = { storage, comparisonModules };
+function memoryDatabase(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  return db;
+}
+
+module.exports = { storage, comparisonModules, memoryDatabase };

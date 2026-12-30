@@ -4,10 +4,11 @@ const { DatabaseSync } = require('node:sqlite');
 const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
-const { storage, comparisonModules } = require('./sqlite.cjs');
+const { storage, comparisonModules, memoryDatabase } = require('./sqlite.cjs');
 const { seedHistory, extendHistory, interleaveHistory, rankingInputs, recordWindowInputs, firstId } = require('./history-fixture.cjs');
 const { loadSource } = require('./load-source.cjs');
 const workout = require('../src/workout.ts');
+const theme = require('../src/theme.ts');
 const { calendarFrequency, dayStart, periodTotals, volumeText } = require('../src/progress.ts');
 const { spokenDuration, watchRestDeadline } = require('../src/restClock.ts');
 const { DraftWrites } = require('../src/draftWrites.ts');
@@ -450,20 +451,21 @@ test('RE01 prévia combinada corresponde à ficha reaberta', async t => {
   assert.equal(await reopened.reviewPlan(id), null);
 });
 
-// Compile the actual pure chart calculation without mounting React Native.
-function chart() {
-  const ts = require('typescript');
-  const source = readFileSync(require.resolve('../src/ExerciseHistoryChart.tsx'),'utf8');
-  const start = source.indexOf('export function historyPoints');
-  const end = source.indexOf('export function ExerciseHistoryChart');
-  assert.ok(start>=0 && end>start);
-  const code = ts.transpile(source.slice(start,end),{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022});
-  const out = {};
-  new Function('exports','formatSet','volumeText',code)(out,workout.formatSet,String);
-  return out.historyPoints;
+function loadHistoryPoints() {
+  const modules = {
+    react: {},
+    'react/jsx-runtime': {},
+    'react-native': { StyleSheet: { create: styles => styles } },
+    'react-native-svg': {},
+    './theme': theme,
+    './ui': {},
+    './progress': { volumeText },
+    './workout': workout,
+  };
+  return loadSource(require.resolve('../src/ExerciseHistoryChart.tsx'), name => modules[name]).historyPoints;
 }
 
-test('F treino, métricas, revisão parcial e nova sessão',async t=>{
+test('F treino parcial preserva revisão, referências da ficha e métricas após substituição',async t=>{
   let {api,f}=await setup(t);
   await api.savePlan(undefined,plan('B',[single(3)]));
   await api.setAutoSequence(1,true);
@@ -527,7 +529,7 @@ test('F treino, métricas, revisão parcial e nova sessão',async t=>{
   assert.deepEqual((await api.loadWorkout()).last,state.last);
   assert.deepEqual({...await api.lastTraditionalSet(3)},{grams:32500,reps:9});
   assert.equal((await api.listExerciseHistory(1)).entries.length,0);
-  const points=chart();
+  const points=loadHistoryPoints();
   const blank=await api.listExerciseHistory(2);
   assert.deepEqual(points(blank.entries,'load'),[]);
   assert.deepEqual(points(blank.entries,'reps').map(p=>p.value),[8]);
@@ -767,8 +769,7 @@ test('D02 troca recupera apenas a referência antiga do substituto após perder 
 
 async function performanceFixture(t, count) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2030, 0, 1) });
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
+  const db = memoryDatabase(t);
   const queries = [];
   const api = storage(db, { onQuery: query => queries.push(query) });
   await api.loadWorkoutStart();
@@ -1531,24 +1532,41 @@ for(const kg of ['','0']) test('V avulsas com carga '+(kg||'vazia'),async t=>{
   assert.deepEqual([last.grams,last.reps],[5000,7]);
 });
 
-test('RE02 foco de transicao usa o no atual e cancela pedidos cobertos ou desmontados', async () => {
-  const ts = require('typescript');
-  const source = readFileSync(require.resolve('../src/ui.tsx'), 'utf8');
-  const start = source.indexOf('export function scheduleTransitionFocus');
-  const end = source.indexOf('export function useTransitionFocus', start);
-  const code = ts.transpile(source.slice(start, end), { module: ts.ModuleKind.CommonJS });
+test('RE02 foco de transição usa o nó atual e cancela pedidos cobertos ou desmontados', async t => {
   const frames = new Map();
   const checks = [];
   const focused = [];
   const state = { currentState: 'active' };
   let id = 0;
-  const exports = {};
-  new Function('exports', 'requestAnimationFrame', 'cancelAnimationFrame', 'AccessibilityInfo', 'AppState', code)(
-    exports, callback => { frames.set(++id, callback); return id; }, key => frames.delete(key), {
-      isScreenReaderEnabled: () => new Promise(resolve => checks.push(resolve)),
-      sendAccessibilityEvent: (node, event) => focused.push([node, event]),
-    }, state,
-  );
+  const animationFrames = {
+    requestAnimationFrame(callback) {
+      frames.set(++id, callback);
+      return id;
+    },
+    cancelAnimationFrame: key => frames.delete(key),
+  };
+  for (const [name, value] of Object.entries(animationFrames)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else delete globalThis[name];
+    });
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  const modules = {
+    react: { createContext: value => ({ value }) },
+    'react/jsx-runtime': {},
+    'react-native': {
+      AccessibilityInfo: {
+        isScreenReaderEnabled: () => new Promise(resolve => checks.push(resolve)),
+        sendAccessibilityEvent: (node, event) => focused.push([node, event]),
+      },
+      AppState: state,
+      StyleSheet: { create: styles => styles },
+    },
+    './theme': theme,
+  };
+  const { scheduleTransitionFocus: schedule } = loadSource(require.resolve('../src/ui.tsx'), name => modules[name]);
   function frame() {
     for (const [key, callback] of frames) {
       frames.delete(key);
@@ -1559,7 +1577,6 @@ test('RE02 foco de transicao usa o no atual e cancela pedidos cobertos ou desmon
     checks.shift()(enabled);
     await Promise.resolve();
   }
-  const schedule = exports.scheduleTransitionFocus;
   let target = 'serie anterior';
   let settled = 0;
   const obsolete = schedule(() => target, () => { settled++; });
@@ -1591,7 +1608,9 @@ test('RE02 foco de transicao usa o no atual e cancela pedidos cobertos ou desmon
   assert.deepEqual(focused, [['proxima serie', 'focus']]);
 });
 
-test('RE02 fluxo de foco no treino distingue registro, pausa, teclado, painel e recuperacao', () => {
+// The RNTL coverage exercises real navigation. Keep the synchronous effect
+// scenario for intermediate keyboard/ref and recovery states it does not drive.
+test('RE02 fluxo de foco no treino distingue registro, pausa, teclado, painel e recuperação', () => {
   const ts = require('typescript');
   const source = readFileSync(require.resolve('../App.tsx'), 'utf8');
   const start = source.indexOf('  useLayoutEffect(() => {\n    if (closingPanel) return;');

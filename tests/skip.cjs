@@ -1,7 +1,6 @@
 // node --test tests/skip.cjs (Node 22.21+). Run the production queries against SQLite.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { DatabaseSync } = require('node:sqlite');
 const workout = require('../src/workout.ts');
 
 function downgrade20(db) {
@@ -10,7 +9,7 @@ function downgrade20(db) {
   db.exec('DROP TABLE plan_baseline; PRAGMA user_version=20');
 }
 
-const { storage } = require('./sqlite.cjs');
+const { storage, memoryDatabase } = require('./sqlite.cjs');
 
 const otherDraft = JSON.stringify({ draft: { name: 'B', objective: 'Outro', blocks: [] }, objectiveId: 2 });
 for (const [version, scope, content, keep, edited] of [
@@ -25,8 +24,7 @@ for (const [version, scope, content, keep, edited] of [
   [12, 'new:2', otherDraft, false],
   [11, 'new:2', otherDraft, true, true],
 ]) test(`B01 v${version} ${scope} ${content} ${edited ? 'editado' : ''}`, async t => {
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
+  const db = memoryDatabase(t);
   const prototypeData = JSON.stringify({
     startedAt: 1000, sets: [{ id: 's', exercise: 0, number: 1, done: true, kg: '40', reps: '7' }],
     rest: { source: 's', pausedMs: 30000 },
@@ -57,8 +55,7 @@ for (const [version, scope, content, keep, edited] of [
 });
 
 async function fixture(t) {
-  const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
+  const db = memoryDatabase(t);
   const api = storage(db);
   await api.loadWorkout();
   db.exec(`
@@ -974,8 +971,7 @@ test('A03 legado incompatível não importa parcialmente',async t=>{
     JSON.stringify({startedAt:10,sets:[legacyRow,{...legacyRow,id:'y'}]}),
     JSON.stringify({startedAt:10,sets:[legacyRow],rest:{source:'x',pausedMs:5,endsAt:50}}),
     JSON.stringify({startedAt:10,sets:[legacyRow],rest:{source:'z',pausedMs:5}})]) {
-    const db=new DatabaseSync(':memory:');
-    t.after(()=>db.close());
+    const db = memoryDatabase(t);
     const data=await storage(db,{prototypeData:raw}).loadWorkout();
     assert.equal(data.session,null);
     assert.match(data.legacyWarning,/anterior/);
@@ -1003,8 +999,7 @@ test('A03 rascunho parcial, métodos e circuito sobrevivem à serialização e �
 });
 
 test('A03 legado esparso, pausa, carga zero e ausente sobrevivem à reabertura',async t=>{
-  const db=new DatabaseSync(':memory:');
-  t.after(()=>db.close());
+  const db = memoryDatabase(t);
   const prototypeData=JSON.stringify({startedAt:10,sets:[legacyRow,
     {...legacyRow,id:'y',number:2,kg:'',done:false}],rest:{source:'x',pausedMs:1234}});
   const data=await storage(db,{prototypeData}).loadWorkout();
@@ -1031,8 +1026,7 @@ test('A03 revisão distingue ausência, falha de leitura e referência válida',
 });
 
 test('A03 falha ao importar reverte o lote e permite retomar da fonte intacta',async t=>{
-  const db=new DatabaseSync(':memory:');
-  t.after(()=>db.close());
+  const db = memoryDatabase(t);
   const prototypeData=JSON.stringify({startedAt:100,sets:[legacyRow,
     {...legacyRow,id:'z',number:3,kg:'2,5'}],rest:{source:'z',endsAt:Date.now()+60000}});
   let fail=true;

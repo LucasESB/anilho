@@ -910,3 +910,54 @@ No cenário de 5.000 sessões intercaladas, o ranqueamento passou de 94.120 para
 `npm run test:performance` passou com 6 casos. `npm run check` aprovou TypeScript, 143 testes Node e 27 testes de interface. `npm run coverage:node` aprovou os 143 testes e gerou HTML, JSON e LCOV para 20 fontes. `storage.ts` teve 92,67% de linhas e 81,13% de ramos. Os contadores registraram 33 chamadas a `readScopedRecords`, 31 a `loadHistoryPage` e 12 a `loadStatistics`. Os contadores TypeScript mostram execução da lógica de leitura. A cardinalidade e a paridade verificadas no SQLite dão cobertura ao comportamento interno da consulta.
 
 `npm run check:release` repetiu a checagem e exportou os dois bundles Hermes, para Android e iOS, com entradas correspondentes em `.expo-export/metadata.json`.
+
+## Acompanhamento F09 · Manutenção de fixtures e recortes
+
+### Diagnóstico e priorização
+
+| Área | Situação na linha de base | Decisão |
+| --- | --- | --- |
+| `tests/regression.cjs` · gráfico e foco | Três cenários executavam código delimitado por `indexOf` e `slice`, transpilado em tempo de teste e avaliado com `new Function`. A ordem de declarações vizinhas era parte da fixture. O gráfico substituía `volumeText` por `String`. | Carregar os módulos completos de gráfico e foco com `loadSource`. Manter o cenário síncrono do efeito do App enquanto os estados intermediários ainda dependem da fixture de refs. |
+| `tests/load-source.cjs` e `tests/coverage-tools/` | O F04 já compila módulos completos e guarda apenas a função compilada em cache. Cada execução ganha novos exports e um resolvedor de imports. A instrumentação usa os caminhos e intervalos originais. | Reutilizar o mecanismo de transpilação e `new Function`. Atualizar o verificador para distinguir inicialização, funções executadas e componentes sem execução. |
+| `tests/sqlite.cjs`, `tests/skip.cjs` e `tests/regression.cjs` | Seis bancos em memória repetiam a abertura e o fechamento. Bancos de arquivo já têm limpeza própria e são necessários para testar a reabertura. As preparações de domínio têm papéis diferentes, incluindo migração, treino e volume para desempenho. | Unificar o ciclo de vida dos bancos em memória. Preservar registros e falhas de cada cenário junto do teste, incluindo a simulação de falhas do adaptador. |
+| `tests/history-fixture.cjs` · F07 e RD01 | `recordWindowInputs` separa a projeção final do SQL capturado com `lastIndexOf` e `slice`. O limite depende da forma da consulta e permite medir as cardinalidades de `ranked` e `marks` no SQLite. | Manter a guarda estrutural, as comparações de paridade, os volumes sintéticos e os benchmarks. Os demais `slice` de paginação e de listas operam em dados. |
+| `tests/ui/` · F02 e F06 | RNTL monta o App e Operations reais com uma sessão simulada por teste. O estado da fixture é reinicializado no `beforeEach`, e os mocks são restaurados ou limpos no `afterEach`. As promessas controladas e o acesso às refs nativas simulam condições que o renderizador não produz sozinho. | Manter a fixture compartilhada e os testes com consultas semânticas. Os stubs usados no Node para PlanReview e RestTimer já carregam os módulos completos e exercitam casos distintos da suíte Jest. |
+| `package.json`, `jest.config.cjs` e `.github/workflows/quality.yml` | A descoberta explícita do Node e o padrão Jest já separam os dois ambientes. O CI usa os scripts da raiz e Node 22.21.0. | Preservar descoberta, filtros, instrumentação, benchmarks e workflow. Conferir localmente os mesmos comandos do CI. |
+
+A prioridade foi retirar os dois recortes com substituição direta e reduzir a repetição no fechamento do SQLite. O tamanho dos arquivos, a presença de casos integrados com vários passos e os stubs de módulos que já passam pelo F04 não justificaram dividir os testes ou criar novas camadas de fixtures. Os cenários examinados reinicializam estado, dados e mocks por teste. O adaptador SQLite recebe uma conexão emprestada, cuja limpeza pertence à fixture.
+
+### Mudanças e evidência de eficácia
+
+- `tests/regression.cjs` carrega `ExerciseHistoryChart.tsx` inteiro e chama `historyPoints` com dados do SQLite. O cálculo usa os formatadores reais. O teste mantém as expectativas independentes para carga em branco, zero, repetições e volume. O teste RE02 carrega `ui.tsx` inteiro e mantém os relógios de animação determinísticos, os estados do app, o cancelamento e a verificação do nó atual. As funções globais de animação são restauradas ao terminar. Os títulos tocados foram ajustados para descrever o cenário e o efeito esperado.
+- `tests/sqlite.cjs` fornece `memoryDatabase(t)`, usado por cinco cenários ou preparações em `tests/skip.cjs` e pela fixture de desempenho em `tests/regression.cjs`. Cada chamada abre um banco independente e registra seu fechamento no contexto do teste. O adaptador e as fixtures em arquivo mantêm seus ciclos de vida.
+- `tests/coverage-tools/verify.cjs` verifica a execução das duas funções e de ramos nos pontos originais. Também verifica contadores zerados para a renderização do gráfico e o hook de foco na suíte Node, e para as duas funções migradas quando se executa somente F05.
+- Em cópias temporárias de `src/` e `tests/`, acrescentar 1 ao volume fez falhar a comparação que esperava `[0, 292500]`. Omitir o envio de foco no agendador fez falhar a comparação que esperava o nó da próxima série. Mover cada uma das funções para o fim de seu módulo manteve o teste correspondente verde. As cópias foram removidas após os ensaios.
+
+O recorte de `App.tsx` continua executando o efeito de foco com controle direto do teclado, da ref de entrada focada, do fechamento do painel e da recuperação. O F06 já cobre navegação e foco reais, mas seus cenários não exercitam todas essas combinações de estados. O recorte permanece sem contadores Node e pode exigir manutenção se o efeito mudar de posição. A guarda SQL de RD01 também depende do formato da projeção final. Mudar essa forma exige manter a medição real das janelas e a paridade do resultado.
+
+### Cobertura e duração
+
+Os relatórios completos passaram com 143 testes Node e 27 Jest em 4 suítes nos dois momentos. A comparação usa 20 fontes TypeScript em cada relatório. Os valores são percentuais de linhas, funções e ramos, nessa ordem. Ramos incluem as alternativas e os operandos lógicos contabilizados pelo Istanbul.
+
+| Escopo | Antes | Depois |
+| --- | --- | --- |
+| Node · total | 36,45 / 27,30 / 28,36 | 37,38 / 27,97 / 28,89 |
+| Node · `ExerciseHistoryChart.tsx` | 0 / 0 / 0 | 23,25 / 20,00 / 28,00 |
+| Node · `ui.tsx` | 0 / 0 / 0 | 15,11 / 9,30 / 7,75 |
+| Node · `theme.ts` | 0 / 100 / 100 | 100 / 100 / 100 |
+| Node · `App.tsx` | 0 / 0 / 0 | 0 / 0 / 0 |
+| Node · `storage.ts` | 92,67 / 91,56 / 81,13 | 92,67 / 91,56 / 81,13 |
+| Jest · total | 36,94 / 29,00 / 35,16 | 36,94 / 29,00 / 35,16 |
+
+Os percentuais Node registram a lógica já exercitada de gráfico e foco e a inicialização dos módulos completos, incluindo os estilos e os tokens de tema. `theme.ts` só contém declarações de valores, por isso funções e ramos já apareciam com 100% sem itens no denominador. Nenhum cenário saiu da coleta, e o componente do gráfico continua sem execução no Node.
+
+No Windows com Node 22.21.0, em uma execução de cada comando, `npm run check` levou 38,03 s antes e 36,09 s depois. `npm run coverage` levou 38,04 s antes e 36,23 s depois. A etapa Node instrumentada passou de 5,48 s para 5,57 s, e o Jest instrumentado de 26,48 s para 25,82 s. São tempos locais de checagem, sujeitos ao cache e à carga da máquina.
+
+### Validação e parecer
+
+- `npm run check` e `npm run coverage` passaram. A comparação dos nomes descobertos pelo Node mostrou apenas os três títulos revisados, com os demais cenários preservados.
+- A prova do F04 aprovou os 20 caminhos e os intervalos de linhas e colunas dos relatórios completos e filtrados. No Node completo, `historyPoints` teve 5 chamadas na linha 15 e `scheduleTransitionFocus` teve 6 na linha 53. Os ramos de exclusão de séries do gráfico e cancelamento de foco tiveram execução dos dois lados. No filtro F05, ambas as funções ficaram com zero chamadas.
+- `npm run test:performance` aprovou 6 guardas. `npm run check:release` repetiu a checagem completa e gerou os bundles Hermes de Android e iOS, ambos confirmados em `.expo-export/metadata.json`.
+- A suíte Jest passou nas execuções de checagem, cobertura e release. A rodada adicional com `npm run test:ui -- --detectOpenHandles` também passou com 27 testes, sem indicação de recursos pendentes.
+
+O F09 atende ao aceite incremental. Os casos migrados aceitam reordenação interna e preservam a detecção dos defeitos simulados. Os riscos residuais ficam no recorte síncrono do App, na dependência estrutural da projeção SQL nas guardas de desempenho e nos pontos em que o renderizador precisa simular refs ou eventos nativos. A validação foi local. A execução remota no GitHub Actions e a homologação em aparelho ficam fora desta verificação.
