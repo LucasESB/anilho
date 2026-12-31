@@ -769,7 +769,19 @@ export function loadWorkout() {
 }
 
 export function loadWorkoutStart() {
-  return access(db => readWorkout(db, true));
+  return access(async db => {
+    const workout = await readWorkout(db, true);
+    if (workout.plans.length || workout.blockedPlans.length || workout.objectives.length ||
+      workout.session || workout.blockedSession) {
+      return { ...workout, hasSavedWorkoutData: true };
+    }
+    const saved = await db.getFirstAsync<{ present: number }>(`
+      SELECT EXISTS(SELECT 1 FROM plan)
+        OR EXISTS(SELECT 1 FROM session)
+        OR EXISTS(SELECT 1 FROM plan_draft) AS present
+    `);
+    return { ...workout, hasSavedWorkoutData: saved?.present === 1 };
+  });
 }
 
 // B01 checks the envelope in SQL. An unknown nested format must also keep the template.

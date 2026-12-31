@@ -3,6 +3,7 @@ import { DraftWrites } from './src/draftWrites';
 import { findExercises, indexExerciseCatalog } from './src/workout';
 import { UnconfirmedWrite, WorkoutRuleError } from './src/storage';
 import { PlanReview } from './src/PlanReview';
+import { Onboarding } from './src/Onboarding';
 import type { Selection } from './src/planChanges';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode, type Ref } from 'react';
 import {
@@ -66,6 +67,7 @@ type Screen = 'archive' | 'home' | 'objective' | 'objectiveEditor' | 'editor' | 
   | 'statistics' | 'statisticsExercise';
 type Perform = <T>(task: (signal: AbortSignal) => Promise<T>, accept: (result: T) => void, kind?: Operation) => void;
 const restVibrationKey = 'anilho.rest-vibration';
+const onboardingKey = 'anilho.onboarding.v1';
 const periodOptions = [
   { value: 'all', label: 'Todo o histórico' },
   { value: 'month', label: 'Este mês' },
@@ -119,6 +121,7 @@ function confirmLeave(leave: () => void) {
 function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   const { width } = useWindowDimensions();
   const [screen, setScreen] = useState<Screen>('home');
+  const [tutorial, setTutorial] = useState<'first' | 'review'>();
   const [blockedPlans, setBlockedPlans] = useState<string[]>([]);
   const [blockedSession, setBlockedSession] = useState<string>();
   const [blockedPlanId, setBlockedPlanId] = useState<number>();
@@ -235,8 +238,14 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   };
 
   useEffect(() => {
-    run('open', loadWorkoutStart, data => {
+    run('open', async () => {
+      const data = await loadWorkoutStart();
+      const firstVisit = !data.hasSavedWorkoutData && !data.legacyWarning &&
+        await AsyncStorage.getItem(onboardingKey).then(value => value === null, () => false);
+      return { data, firstVisit };
+    }, ({ data, firstVisit }) => {
       hydrate(data);
+      if (firstVisit) setTutorial('first');
       if (data.legacyWarning) Alert.alert('Importação indisponível', data.legacyWarning);
     });
     return () => operations.reset();
@@ -318,14 +327,14 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   }
 
   useEffect(() => {
-    if (screen === 'editor') return;
+    if (screen === 'editor' || tutorial) return;
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
       if (screen === 'home' && !operations.busy && (!failed || !plans)) return false;
       goBack();
       return true;
     });
     return () => back.remove();
-  }, [screen, selectedObjective, busy, failed, showExercises, detail, reviewSelection, reviewState]);
+  }, [screen, selectedObjective, busy, failed, showExercises, detail, reviewSelection, reviewState, tutorial]);
 
   function openWorkout(planId: number) {
     perform(() => startWorkout(planId), active => {
@@ -467,6 +476,15 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
 
   if (!fontsReady) return <Copy style={styles.loading}>Carregando Anilhô…</Copy>;
 
+  if (tutorial) return <Onboarding busy={busy} review={tutorial === 'review'} onClose={() => {
+    if (tutorial === 'review') setTutorial(undefined);
+    else perform(() => AsyncStorage.setItem(onboardingKey, 'done').then(() => true, () => false), saved => {
+      setTutorial(undefined);
+      if (!saved) Alert.alert('Preferência do tutorial indisponível',
+        'Você pode continuar usando o app. O tutorial pode aparecer na próxima abertura.');
+    });
+  }} />;
+
   let content;
   if (restricted && screen === 'home') {
     content = <View style={styles.loadingBox}>
@@ -596,6 +614,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       onAssign={(id, destination) => perform(() => assignPlan(id, destination), updateLibrary)} />;
   } else {
     content = <Home blockedPlans={blockedPlans} blockedSession={blockedSession} objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
+      onTutorial={() => setTutorial('review')}
       onArchived={() => perform(loadArchivedPlans, data => { setArchived(data); setScreen('archive'); }, 'read')}
       onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
       onStart={openWorkout} />;
@@ -1120,9 +1139,10 @@ function ArchivedPlans({ plans, blockedPlans, activity, busy, onBack, onRestore,
   </View>;
 }
 
-function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, activity, last, session, busy, onSelect, onCreate, onCreatePlan, onStart }: LibraryProps & {
+function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives, plans, activity, last, session, busy, onSelect, onCreate, onCreatePlan, onStart }: LibraryProps & {
   blockedPlans: string[]; last: LastWorkout;
   onArchived: () => void;
+  onTutorial: () => void;
   onSelect: (id: number | null) => void; onCreate: () => void; onCreatePlan: (id?: number) => void;
 }) {
   const [panel, setPanel] = useState<'create' | 'choose' | Plan>();
@@ -1234,6 +1254,7 @@ function Home({ blockedPlans, blockedSession, onArchived, objectives, plans, act
         </Touch>;
       })}
       <Button icon={Archive} label="Fichas arquivadas" disabled={busy} onPress={onArchived} />
+      <Button variant="ghost" label="Como usar o Anilhô" disabled={busy} onPress={onTutorial} />
     </ScrollView>
     {panel === 'create' && <LibrarySheet title="Criar" close={close}>
       <SheetItem label="Criar ficha" icon={ClipboardList} onPress={() => { close(); onCreatePlan(); }} />

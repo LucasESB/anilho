@@ -77,7 +77,7 @@ beforeEach(async () => {
     session: structuredClone(persisted), plans: [], objectives: [], activity: [], last: null,
     blockedPlans: [], blockedSession: undefined, blockedPlanId: undefined, legacyWarning: undefined,
   });
-  loadWorkoutStart.mockImplementation(async () => read());
+  loadWorkoutStart.mockImplementation(async () => ({ ...read(), hasSavedWorkoutData: true }));
   loadWorkout.mockImplementation(async () => read());
   startWorkout.mockImplementation(async () => structuredClone(persisted));
   loadPrevious.mockImplementation(async () => new Map());
