@@ -45,8 +45,8 @@ export function RestCountdown({ rest }: { rest: Rest }) {
   </Copy>;
 }
 
-export function RestTimer({ rest, preview, busy, onAction }: {
-  rest: Rest; preview: string; busy: boolean; onAction: (action: RestAction) => void;
+export function RestTimer({ rest, preview, busy, guiding = false, onAction }: {
+  rest: Rest; preview: string; busy: boolean; guiding?: boolean; onAction: (action: RestAction) => void;
 }) {
   const { width, fontScale } = useWindowDimensions();
   const narrow = width / fontScale < 305;
@@ -56,9 +56,9 @@ export function RestTimer({ rest, preview, busy, onAction }: {
   const [expanded, setExpanded] = useState(false);
   const status = finished ? (rest.short ? 'Pausa curta concluída' : 'Descanso concluído')
     : rest.short ? 'Pausa curta' : paused ? 'Descanso pausado' : 'Descanso';
-  return <View style={styles.timer}>
+  return <View style={[styles.timer, guiding && styles.guideTimer]}>
     <View style={styles.line}>
-      <Touch accessibilityHint={expanded ? 'Oculta os detalhes do descanso' : 'Mostra os detalhes do descanso'}
+      <Touch tutorialTarget={!finished} accessibilityHint={expanded ? 'Oculta os detalhes do descanso' : 'Mostra os detalhes do descanso'}
         accessibilityRole="button" accessibilityState={{ expanded }} accessibilityLiveRegion="none"
         accessibilityLabel={status} accessibilityValue={{ text: spokenDuration(seconds) }}
         onPress={() => setExpanded(!expanded)} style={styles.label}>
@@ -70,16 +70,16 @@ export function RestTimer({ rest, preview, busy, onAction }: {
         </View>
         <ChevronDown size={16} color={colors.blueLight} style={expanded && styles.up} />
       </Touch>
-      {!finished && <View style={styles.actions}>
+      {!finished && <View style={[styles.actions, guiding && styles.guideActions]}>
         {!rest.short && <>
-          <Button compact label="−15" accessibilityLabel="Diminuir descanso em 15 segundos"
-            disabled={busy} onPress={() => onAction('shorten')} />
-          <Button compact iconOnly label={paused ? 'Continuar descanso' : 'Pausar descanso'}
-            icon={paused ? Play : Pause} disabled={busy} onPress={() => onAction('toggle')} />
-          <Button compact label="+15" accessibilityLabel="Acrescentar 15 segundos ao descanso"
+          {!guiding && <Button compact label="−15" accessibilityLabel="Diminuir descanso em 15 segundos"
+            disabled={busy} onPress={() => onAction('shorten')} />}
+          {(!guiding || paused) && <Button tutorialTarget={paused} compact iconOnly label={paused ? 'Continuar descanso' : 'Pausar descanso'}
+            icon={paused ? Play : Pause} disabled={busy} onPress={() => onAction('toggle')} />}
+          <Button tutorialTarget compact label="+15" accessibilityLabel="Acrescentar 15 segundos ao descanso"
             disabled={busy} onPress={() => onAction('extend')} />
         </>}
-        <Button compact iconOnly={narrow} icon={narrow ? SkipForward : undefined} label="Pular" accessibilityLabel={rest.short ? 'Pular pausa curta' : 'Pular descanso'}
+        <Button tutorialTarget compact iconOnly={narrow && !guiding} icon={narrow && !guiding ? SkipForward : undefined} label="Pular" accessibilityLabel={rest.short ? 'Pular pausa curta' : 'Pular descanso'}
           disabled={busy} onPress={() => onAction('skip')} />
       </View>}
     </View>
@@ -89,6 +89,8 @@ export function RestTimer({ rest, preview, busy, onAction }: {
 
 const styles = StyleSheet.create({
   timer: { backgroundColor: colors.blueSubtle, borderRadius: radius.button, padding: space.sm, gap: space.sm },
+  guideTimer: { backgroundColor: colors.surface, paddingHorizontal: space.md },
+  guideActions: { gap: space.sm },
   line: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, alignItems: 'center', justifyContent: 'space-between' },
   label: { minHeight: size.touch, minWidth: size.touch, flexShrink: 1, alignItems: 'center', flexDirection: 'row', gap: space.xs },
   clock: { flexShrink: 1 },

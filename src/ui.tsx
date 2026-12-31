@@ -7,6 +7,8 @@ import type { LucideIcon } from 'lucide-react-native';
 import { colors, motion, radius, size, space, type } from './theme';
 
 const ReducedMotion = createContext(true);
+export const TutorialLocked = createContext(false);
+const shaded = { opacity: 0.24 };
 
 // Give users who need extra reading time a longer opportunity to undo.
 export function useActionTimeout(base: number) {
@@ -114,47 +116,60 @@ export function Reveal({ children, style, duration = motion.expand }: {
   return <Animated.View style={[style, { opacity }]}>{children}</Animated.View>;
 }
 
-export function Copy({ children, style, ...props }: TextProps & { ref?: Ref<ComponentRef<typeof Text>> }) {
-  return <Text {...props} style={[styles.copy, style]}>{children}</Text>;
+export function Copy({ children, style, tutorialTarget, ...props }: TextProps & { tutorialTarget?: boolean; ref?: Ref<ComponentRef<typeof Text>> }) {
+  const guiding = useContext(TutorialLocked);
+  return <Text {...props} style={[styles.copy, style, guiding && !tutorialTarget && props.accessibilityRole !== 'alert' && shaded]}>{children}</Text>;
 }
 
 export function Heading({ children, style, ref }: {
   children: ReactNode; style?: StyleProp<TextStyle>; ref?: Ref<ComponentRef<typeof Text>>;
 }) {
-  return <Text ref={ref} accessibilityRole="header" style={[styles.heading, style]}>{children}</Text>;
+  return <Text ref={ref} accessibilityRole="header" style={[styles.heading, style, useContext(TutorialLocked) && shaded]}>{children}</Text>;
 }
 
-export function Field({ style, onFocus, onBlur, ...props }: ComponentProps<typeof TextInput>) {
+export function Field({ style, onFocus, onBlur, tutorialTarget, ...props }: ComponentProps<typeof TextInput> & { tutorialTarget?: boolean }) {
+  const guiding = useContext(TutorialLocked);
+  const blocked = guiding && !tutorialTarget;
   const [focused, setFocused] = useState(false);
-  return <TextInput selectionColor={colors.blueLight} {...props}
+  return <TextInput selectionColor={colors.blueLight} {...props} editable={blocked ? false : props.editable}
     onFocus={event => { setFocused(true); onFocus?.(event); }}
     onBlur={event => { setFocused(false); onBlur?.(event); }}
-    style={[style, focused && styles.focus]} />;
+    style={[style, guiding && !blocked && styles.guideField, focused && styles.focus, blocked && shaded]} />;
 }
 
-export function Touch({ style, onBlur, onFocus, ...props }: PressableProps & { ref?: Ref<ComponentRef<typeof View>> }) {
+export function Touch({ style, onBlur, onFocus, tutorialTarget, ...props }: PressableProps & { tutorialTarget?: boolean; ref?: Ref<ComponentRef<typeof View>> }) {
   const [focused, setFocused] = useState(false);
+  const guiding = useContext(TutorialLocked);
+  const blocked = guiding && !tutorialTarget;
   return <Pressable {...props}
+    disabled={blocked || props.disabled}
+    accessibilityState={blocked ? { ...props.accessibilityState, disabled: true } : props.accessibilityState}
     onFocus={event => { setFocused(true); onFocus?.(event); }}
     onBlur={event => { setFocused(false); onBlur?.(event); }}
     style={state => [typeof style === 'function' ? style(state) : style,
-      state.pressed && props.accessibilityRole && typeof style !== 'function' && styles.pressed, focused && styles.focus]} />;
+      state.pressed && props.accessibilityRole && typeof style !== 'function' && styles.pressed, focused && styles.focus,
+      blocked && shaded]}>
+    {guiding && typeof props.children !== 'function'
+      ? <TutorialLocked.Provider value={false}>{props.children}</TutorialLocked.Provider>
+      : props.children}
+  </Pressable>;
 }
 
 type ButtonProps = {
+  tutorialTarget?: boolean;
   label: string; accessibilityLabel?: string; onPress: () => void; icon?: LucideIcon;
   primary?: boolean; compact?: boolean; iconOnly?: boolean; disabled?: boolean; busy?: boolean;
   variant?: 'secondary' | 'outline' | 'ghost' | 'danger' | 'destructive';
   selected?: boolean; expanded?: boolean; style?: StyleProp<ViewStyle>; ref?: Ref<ComponentRef<typeof View>>;
 };
 
-export function Button({ label, accessibilityLabel = label, onPress, icon: Icon, primary = false, compact = false,
+export function Button({ tutorialTarget, label, accessibilityLabel = label, onPress, icon: Icon, primary = false, compact = false,
   iconOnly = false, disabled = false, busy = false, selected, expanded, variant = 'secondary', style, ref }: ButtonProps) {
   const inactive = disabled || busy;
   const destructive = variant === 'destructive';
   const tone = disabled && !busy ? colors.muted : primary || destructive ? colors.canvas
     : variant === 'danger' ? colors.error : variant === 'outline' || variant === 'ghost' ? colors.blueLight : colors.text;
-  return <Touch ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+  return <Touch tutorialTarget={tutorialTarget} ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
     accessibilityState={{ disabled: inactive, busy, selected, expanded }} disabled={inactive} onPress={onPress}
     style={({ pressed }) => [
       styles.button, compact && styles.compact, iconOnly && styles.icon,
@@ -190,7 +205,7 @@ export function Progress({ done, total, label = 'Progresso do treino', valueText
   }, [reduced, value, ratio]);
   return <View accessible accessibilityRole="progressbar" accessibilityLabel={label}
     accessibilityValue={{ min: 0, max: total, now: done, text: valueText ?? done + ' de ' + total }}
-    style={styles.track}>
+    style={[styles.track, useContext(TutorialLocked) && shaded]}>
     <Animated.View style={[styles.fill, { width: value.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }) }]} />
   </View>;
 }
@@ -200,6 +215,7 @@ const styles = StyleSheet.create({
   heading: { ...type.h2, color: colors.text, flexShrink: 1 },
   pressed: { backgroundColor: colors.pressed },
   focus: { outlineWidth: 2, outlineColor: colors.blueLight, outlineOffset: 2 },
+  guideField: { backgroundColor: colors.surface },
   button: {
     minHeight: size.control, minWidth: size.touch, paddingHorizontal: space.lg, paddingVertical: space.md,
     backgroundColor: colors.raised, borderRadius: radius.button, flexDirection: 'row',

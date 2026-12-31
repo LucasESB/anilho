@@ -1,80 +1,81 @@
-import { useEffect, useRef, useState, type ComponentRef } from 'react';
-import { BackHandler, ScrollView, StyleSheet, Text, View } from 'react-native';
-import ClipboardList from 'lucide-react-native/icons/clipboard-list';
-import Play from 'lucide-react-native/icons/play';
-import Check from 'lucide-react-native/icons/check';
-import ChartColumn from 'lucide-react-native/icons/chart-column';
-import { Button, Copy, Heading, useTransitionFocus } from './ui';
+import { createContext, useContext, useEffect, useRef, type ComponentRef, type RefObject } from 'react';
+import { Keyboard, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import X from 'lucide-react-native/icons/x';
+import { Button, Copy, Touch, TutorialLocked } from './ui';
 import { colors, radius, size, space, type } from './theme';
 
-const steps = [
-  {
-    icon: ClipboardList,
-    title: 'Monte sua primeira ficha',
-    body: 'Em Minhas fichas, toque em Criar ficha. Use Adicionar exercício para buscar na biblioteca, configure séries, repetições e descanso e toque em Salvar ficha. Se quiser agrupar fichas, cadastre um objetivo.',
-  },
-  {
-    icon: Play,
-    title: 'Inicie ou retome um treino',
-    body: 'Na ficha, toque em Iniciar treino. Se sair antes de terminar, use Retomar treino em Minhas fichas. A sessão fica salva no aparelho e pode ser retomada sem internet.',
-  },
-  {
-    icon: Check,
-    title: 'Registre suas séries',
-    body: 'Ajuste a carga e as repetições na tela do exercício. Se os valores já estiverem certos, basta tocar em Concluir série. O cronômetro acompanha o descanso configurado.',
-  },
-  {
-    icon: ChartColumn,
-    title: 'Acompanhe sua evolução',
-    body: 'Toque em Finalizar treino para ver o resumo. Use Histórico para rever sessões e Evolução para consultar gráficos e recordes por exercício.',
-  },
-] as const;
+export const Tutorial = createContext<(() => void) | undefined>(undefined);
 
-export function Onboarding({ busy, review, onClose }: { busy: boolean; review: boolean; onClose: () => void }) {
-  const [page, setPage] = useState(0);
-  const heading = useRef<ComponentRef<typeof Text>>(null);
-  const { icon: Icon, title, body } = steps[page];
-  const last = page === steps.length - 1;
-  useTransitionFocus(() => heading.current, [page]);
+type ScrollHost = RefObject<ComponentRef<typeof ScrollView> | null>;
 
+export function useGuideAnchor(host?: ScrollHost, step?: string) {
+  const anchor = useRef<ComponentRef<typeof View>>(null);
+  const { width, height, fontScale } = useWindowDimensions();
   useEffect(() => {
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (!busy) {
-        if (page > 0) setPage(page - 1);
-        else onClose();
-      }
-      return true;
-    });
-    return () => subscription.remove();
-  }, [busy, onClose, page]);
+    if (!host) return;
+    let current = true;
+    let frame: number | undefined;
+    function reveal() {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const scroll = host?.current;
+        const content = scroll?.getInnerViewRef?.();
+        if (!scroll || !content) return;
+        anchor.current?.measureLayout(content, (_x, y) => {
+          if (current && host?.current === scroll) {
+            scroll.scrollTo({ y: Math.max(0, y - space.sm), animated: false });
+          }
+        }, () => {});
+      });
+    }
+    reveal();
+    const hidden = Keyboard.addListener('keyboardDidHide', reveal);
+    return () => {
+      current = false;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      hidden.remove();
+    };
+  }, [host, step, width, height, fontScale]);
+  return anchor;
+}
 
-  return <ScrollView key={page} style={styles.screen} contentContainerStyle={styles.content}>
-    <View style={styles.guide}>
-      <Copy style={styles.step}>Guia do Anilhô · {page + 1} de {steps.length}</Copy>
-      <View style={styles.icon}>
-        <Icon size={28} color={colors.blueLight} accessible={false} />
+export function Hint({ children, detail, end = false, right = false, scroll }: {
+  children: string; detail?: string; end?: boolean; right?: boolean; scroll?: ScrollHost;
+}) {
+  const dismiss = useContext(Tutorial);
+  const anchor = useGuideAnchor(dismiss ? scroll : undefined, children);
+  if (!dismiss) return null;
+  return <TutorialLocked.Provider value={false}>
+    <View ref={anchor} collapsable={false} style={[styles.box, end && styles.last]}>
+      <View style={[styles.row, end && styles.lastRow]}>
+        <View accessible accessibilityLiveRegion="polite" style={styles.message}>
+          <Copy style={styles.title}>{children}</Copy>
+          {detail && <Copy>{detail}</Copy>}
+        </View>
+        {!end && <Touch accessibilityRole="button" accessibilityLabel="Pular tutorial" onPress={dismiss}
+          style={({ pressed }) => [styles.close, pressed && styles.pressed]}>
+          <X size={18} color={colors.muted} accessible={false} />
+        </Touch>}
       </View>
-      <Heading ref={heading} style={type.h1}>{title}</Heading>
-      <Copy style={styles.body}>{body}</Copy>
-      <View style={styles.actions}>
-        <Button primary disabled={busy} busy={busy} label={last ? 'Concluir tutorial' : 'Próximo'}
-          onPress={last ? onClose : () => setPage(page + 1)} />
-        {page > 0 && <Button variant="outline" disabled={busy} label="Etapa anterior" onPress={() => setPage(page - 1)} />}
-        <Button variant="ghost" disabled={busy} label={review ? 'Fechar tutorial' : 'Pular tutorial'} onPress={onClose} />
-      </View>
+      {end ? <Button compact primary label="Concluir tutorial" onPress={dismiss} />
+        : <View pointerEvents="none" style={[styles.pointer, right && styles.tabPointer]} />}
     </View>
-  </ScrollView>;
+  </TutorialLocked.Provider>;
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1 },
-  content: { flexGrow: 1, justifyContent: 'center', padding: space.section },
-  guide: { alignSelf: 'center', width: '100%', maxWidth: size.content, gap: space.lg },
-  step: { ...type.label, color: colors.blueLight },
-  icon: {
-    width: size.training, height: size.training, alignItems: 'center', justifyContent: 'center',
-    backgroundColor: colors.blueSubtle, borderRadius: radius.card, marginTop: space.sm,
+  box: { backgroundColor: colors.raised, borderRadius: radius.card, marginBottom: space.xs },
+  last: { paddingHorizontal: space.lg, paddingBottom: space.lg, margin: space.lg },
+  row: { flexDirection: 'row', alignItems: 'flex-start', paddingLeft: space.lg },
+  lastRow: { paddingLeft: 0 },
+  message: { flex: 1, gap: space.xs, paddingVertical: space.lg },
+  title: { ...type.table, color: colors.text },
+  close: { width: size.touch, height: size.touch, alignItems: 'center', justifyContent: 'center', borderRadius: radius.card },
+  pressed: { backgroundColor: colors.pressed },
+  pointer: {
+    position: 'absolute', bottom: -space.sm, alignSelf: 'center',
+    borderTopWidth: space.sm, borderTopColor: colors.raised,
+    borderLeftWidth: space.sm, borderRightWidth: space.sm, borderLeftColor: 'transparent', borderRightColor: 'transparent',
   },
-  body: { ...type.body, color: colors.text },
-  actions: { gap: space.sm, marginTop: space.lg },
+  tabPointer: { right: '14%' },
 });

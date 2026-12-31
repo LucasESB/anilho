@@ -3,12 +3,12 @@ import { DraftWrites } from './src/draftWrites';
 import { findExercises, indexExerciseCatalog } from './src/workout';
 import { UnconfirmedWrite, WorkoutRuleError } from './src/storage';
 import { PlanReview } from './src/PlanReview';
-import { Onboarding } from './src/Onboarding';
+import { Hint, Tutorial, useGuideAnchor } from './src/Onboarding';
 import type { Selection } from './src/planChanges';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode, type Ref } from 'react';
 import {
   AccessibilityInfo, Alert, AppState, BackHandler, Image, Keyboard, KeyboardAvoidingView,
-  type LayoutChangeEvent, FlatList, Platform, ScrollView, SectionList, StyleSheet, Switch, Text, TextInput, useWindowDimensions, Vibration, View,
+  type LayoutChangeEvent, FlatList, Platform, ScrollView, SectionList, StyleSheet, Switch, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -46,7 +46,7 @@ import Play from 'lucide-react-native/icons/play';
 import Search from 'lucide-react-native/icons/search';
 import Trash2 from 'lucide-react-native/icons/trash-2';
 import X from 'lucide-react-native/icons/x';
-import { announceWorkoutFeedback, focusForScreenReader, scheduleTransitionFocus, useTransitionFocus, ClosingWorkoutPanel, useActionTimeout, Touch, Panel, Field, MotionSettings, Reveal, Button, Copy, Heading, Progress } from './src/ui';
+import { TutorialLocked, announceWorkoutFeedback, focusForScreenReader, scheduleTransitionFocus, useTransitionFocus, ClosingWorkoutPanel, useActionTimeout, Touch, Panel, Field, MotionSettings, Reveal, Button, Copy, Heading, Progress } from './src/ui';
 import { ReorderList } from './src/ReorderList';
 import { exerciseSettings, exerciseSummary, moveItem, previousSettings, resizeSets } from './src/planEditor';
 import { CadenceGuide } from './src/CadenceGuide';
@@ -54,6 +54,7 @@ import { FrequencyCalendar, PeriodOverview, RecordLabel, SessionSummary } from '
 import { dayStart, durationText, historyGroup, volumeText } from './src/progress';
 import { ExerciseHistoryChart } from './src/ExerciseHistoryChart';
 import { RestCountdown, RestTimer, useRestRunning } from './src/RestTimer';
+import { workoutHaptic, useRestNotification } from './src/restNotification';
 import { CadenceError, addExercise, lastTraditionalSet, removeExtra, updateExtraRest } from './src/storage';
 import { canRemoveExtra, validateExtra, type ExtraInput } from './src/workout';
 import { colors, fonts, motion, radius, size, space, type } from './src/theme';
@@ -122,6 +123,8 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   const { width } = useWindowDimensions();
   const [screen, setScreen] = useState<Screen>('home');
   const [tutorial, setTutorial] = useState<'first' | 'review'>();
+  const [guidedPlanId, setGuidedPlanId] = useState<number>();
+  const [tutorialResult, setTutorialResult] = useState<'summary' | 'history'>();
   const [blockedPlans, setBlockedPlans] = useState<string[]>([]);
   const [blockedSession, setBlockedSession] = useState<string>();
   const [blockedPlanId, setBlockedPlanId] = useState<number>();
@@ -137,10 +140,22 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   const [archived, setArchived] = useState<Awaited<ReturnType<typeof loadArchivedPlans>>>();
   const [last, setLast] = useState<LastWorkout>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [vibrateOnRest, setVibrateOnRest] = useState<boolean>();
+  useEffect(() => {
+    let mounted = true;
+    void AsyncStorage.getItem(restVibrationKey).then((value) => {
+      if (mounted) setVibrateOnRest(value === 'true');
+    }).catch(() => {
+      if (mounted) setVibrateOnRest(false);
+    });
+    return () => { mounted = false; };
+  }, []);
+  useRestNotification(allPlans ? session?.rest ?? null : undefined, vibrateOnRest);
   const [previous, setPrevious] = useState<Awaited<ReturnType<typeof loadPrevious>>>(() => new Map());
   const [reviewState, setReviewState] = useState<'open' | 'kept' | 'saved'>('open');
   const [reviewSelection, setReviewSelection] = useState<Selection>();
   const [summary, setSummary] = useState<WorkoutReport>();
+  const summaryScroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const summaryHeading = useRef<ComponentRef<typeof Text>>(null);
   useTransitionFocus(screen === 'summary' ? () => summaryHeading.current : null, [screen]);
   const [history, setHistory] = useState<HistoryIndexEntry[]>([]);
@@ -327,14 +342,15 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   }
 
   useEffect(() => {
-    if (screen === 'editor' || tutorial) return;
+    if (screen === 'editor') return;
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (tutorial && !failed && !restricted && !blockedSession) return true;
       if (screen === 'home' && !operations.busy && (!failed || !plans)) return false;
       goBack();
       return true;
     });
     return () => back.remove();
-  }, [screen, selectedObjective, busy, failed, showExercises, detail, reviewSelection, reviewState, tutorial]);
+  }, [screen, selectedObjective, busy, failed, showExercises, detail, reviewSelection, reviewState, tutorial, restricted, blockedSession]);
 
   function openWorkout(planId: number) {
     perform(() => startWorkout(planId), active => {
@@ -351,10 +367,19 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
   function openEditor(plan?: Plan, destination = selectedObjective) {
     const scope = plan ? `plan:${plan.id}` : `new:${destination ?? 'unassigned'}`;
     perform(() => loadPlanDraft(scope), (draft) => {
-      selectObjective(destination);
-      setEditing(plan);
-      setEditorDraft(draft);
-      setScreen('editor');
+      function edit() {
+        selectObjective(destination);
+        setEditing(plan);
+        setEditorDraft(draft);
+        setScreen('editor');
+      }
+      if (tutorial === 'review' && draft && objectiveKey(draft.objective) !== objectiveKey(objective?.name ?? '')) {
+        Alert.alert('Rascunho com outro objetivo',
+          'O rascunho salvo aqui usa outro objetivo ou está sem objetivo. Escolha outra meta para o tutorial ou saia do guia para editar o rascunho.', [
+            { text: 'Escolher outro objetivo', onPress: () => { selectObjective(undefined); setScreen('home'); } },
+            { text: 'Sair e editar', onPress: () => { dismissTutorial(); edit(); } },
+          ]);
+      } else edit();
     }, 'read');
   }
 
@@ -392,6 +417,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
             }, ...current.filter(item => item.planId !== entry.planId)];
           });
         }
+        if (tutorial && entry) setTutorialResult('summary');
         setScreen(entry ? 'summary' : libraryScreen());
       });
     };
@@ -432,6 +458,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       setHistoryRange(calendar ? { period: 'all', month: Date.now() } : { period: 'all' });
       setHistoryPlan(undefined);
       setHistoryObjective(undefined);
+      if (tutorial && tutorialResult === 'summary') setTutorialResult('history');
       setScreen('history');
     }, 'read');
   }
@@ -476,15 +503,19 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
 
   if (!fontsReady) return <Copy style={styles.loading}>Carregando Anilhô…</Copy>;
 
-  if (tutorial) return <Onboarding busy={busy} review={tutorial === 'review'} onClose={() => {
+  function dismissTutorial() {
+    if (operations.busy) return;
+    setTutorialResult(undefined);
+    setGuidedPlanId(undefined);
     if (tutorial === 'review') setTutorial(undefined);
     else perform(() => AsyncStorage.setItem(onboardingKey, 'done').then(() => true, () => false), saved => {
       setTutorial(undefined);
       if (!saved) Alert.alert('Preferência do tutorial indisponível',
         'Você pode continuar usando o app. O tutorial pode aparecer na próxima abertura.');
     });
-  }} />;
+  }
 
+  const guideActive = !!tutorial && !failed && !restricted && !blockedSession;
   let content;
   if (restricted && screen === 'home') {
     content = <View style={styles.loadingBox}>
@@ -498,7 +529,13 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       onBack={goBack} onSave={(name) => {
         perform(() => saveObjective(editingObjective?.id, name), (updated) => {
           updateLibrary(updated);
-          setScreen(libraryScreen());
+          const created = guideActive && !editingObjective
+            ? updated.objectives.find(item => objectiveKey(item.name) === objectiveKey(name))
+            : undefined;
+          if (created) {
+            selectObjective(created.id);
+            setScreen('objective');
+          } else setScreen(libraryScreen());
         });
       }} />;
   } else if (screen === 'editor') {
@@ -515,13 +552,15 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       onSave={(draft) => {
         perform(() => savePlan(editing?.id, draft, draftScope), (updated) => {
           updateLibrary(updated);
+          if (tutorial) setGuidedPlanId(updated.plans.find(item => !plans.some(existing => existing.id === item.id) && item.archivedAt === null)?.id);
           const destination = updated.objectives.find((item) => objectiveKey(item.name) === objectiveKey(draft.objective));
           selectObjective(destination?.id ?? null);
           setScreen('objective');
         });
       }} />;
   } else if (screen === 'active' && session) {
-    content = <ActiveWorkout dirty={dirty} recovery={recovery} key={session.id} session={session} previous={previous} setPrevious={setPrevious} perform={perform}
+    content = <ActiveWorkout vibrateOnRest={vibrateOnRest} setVibrateOnRest={setVibrateOnRest}
+      dirty={dirty} recovery={recovery} key={session.id} session={session} previous={previous} setPrevious={setPrevious} perform={perform}
       busy={busy || failed} update={setSession} showExercises={showExercises}
       onOpenExercise={() => setShowExercises(false)} onShowExercises={() => {
         Keyboard.dismiss();
@@ -529,7 +568,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       }} onBack={goBack} onFinish={finish} />;
   } else if (screen === 'summary' && summary) {
     content = (
-      <ScrollView contentContainerStyle={styles.home} style={styles.flex}>
+      <ScrollView ref={summaryScroll} contentContainerStyle={styles.home} style={styles.flex}>
         <View style={styles.symbolBox}><Check size={28} color={colors.success} accessible={false} /></View>
         <Heading ref={summaryHeading} style={styles.hero}>{summary.done === summary.total ? 'Treino concluído' : 'Treino finalizado'}</Heading>
         <Copy>Treino salvo neste aparelho. Em Ver detalhes, confira as séries que registrou.</Copy>
@@ -540,16 +579,20 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
         {reviewState === 'saved' && <Copy accessibilityRole="alert" style={{ color: colors.success }}>Ficha atualizada para os próximos treinos.</Copy>}
         <Button variant="outline" icon={ClipboardList} label="Ver detalhes" disabled={busy} onPress={() => openEntry(summary)} />
         <Button primary label={selectedObjective === undefined ? 'Voltar ao início' : 'Voltar às fichas'} onPress={goBack} />
-        <Button variant="ghost" icon={History} label="Ver histórico" onPress={openHistory} />
+        <Hint scroll={summaryScroll} detail="Abra o histórico para conferir suas séries.">Treino salvo!</Hint>
+        <Button tutorialTarget primary={guideActive} variant={guideActive ? 'secondary' : 'ghost'}
+          icon={History} label="Ver histórico" onPress={openHistory} />
       </ScrollView>
     );
   } else if (screen === 'statistics' && statistics) {
-    content = <Statistics onCalendar={() => showHistory(true)} onOpen={openEntry} data={statistics} period={statisticsPeriod} busy={busy || failed}
+    content = <>
+      {tutorialResult === 'history' && <Hint end detail="Você pode rever o guia em Minhas fichas.">Aqui você acompanha sua evolução</Hint>}
+      <Statistics onCalendar={() => showHistory(true)} onOpen={openEntry} data={statistics} period={statisticsPeriod} busy={busy || failed}
       onPeriod={changeStatisticsPeriod} onBack={goBack} onSelect={(exercise) => {
       if (operations.busy || failed) return;
       setStatisticsExercise(exercise);
       setScreen('statisticsExercise');
-    }} />;
+    }} /></>;
   } else if (screen === 'statisticsExercise' && statisticsExercise) {
     content = <ExerciseHistory exercise={statisticsExercise} onBack={goBack} backLabel="Voltar à evolução"
       initialPeriod={statisticsPeriod} />;
@@ -605,7 +648,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
         if (restored.name !== plan.name) Alert.alert('Ficha restaurada', 'Já havia uma ficha com esse nome. A ficha voltou como “' + restored.name + '”.');
       })} />;
   } else if (screen === 'objective') {
-    content = <ObjectivePlans blockedSession={blockedSession} blockedPlanId={blockedPlanId} objective={objective} objectives={objectives} activity={activity} busy={busy || failed} plans={plans.filter((plan) => plan.objectiveId === selectedObjective)}
+    content = <ObjectivePlans guidedPlanId={guidedPlanId} blockedSession={blockedSession} blockedPlanId={blockedPlanId} objective={objective} objectives={objectives} activity={activity} busy={busy || failed} plans={plans.filter((plan) => plan.objectiveId === selectedObjective)}
       session={session} onBack={goBack} onRename={() => editObjective(objective)} onStart={openWorkout}
       onArchive={id => perform(() => archivePlan(id), updateLibrary)}
       onEdit={openEditor} onDuplicate={copyPlan} onDelete={plan => perform(() => deletePlan(plan.id), updateLibrary)}
@@ -613,7 +656,7 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       onMove={(objectiveId, planId, direction) => perform(() => movePlanInObjective(objectiveId, planId, direction), updateLibrary)}
       onAssign={(id, destination) => perform(() => assignPlan(id, destination), updateLibrary)} />;
   } else {
-    content = <Home blockedPlans={blockedPlans} blockedSession={blockedSession} objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
+    content = <Home key={tutorial} blockedPlans={blockedPlans} blockedSession={blockedSession} objectives={objectives} plans={plans} activity={activity} last={last} busy={busy || failed} session={session}
       onTutorial={() => setTutorial('review')}
       onArchived={() => perform(loadArchivedPlans, data => { setArchived(data); setScreen('archive'); }, 'read')}
       onSelect={openObjective} onCreate={() => editObjective()} onCreatePlan={id => openEditor(undefined, id)}
@@ -625,7 +668,9 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
     : sectionScreen === 'statistics' || sectionScreen === 'statisticsExercise' ? 'statistics'
     : screen === 'home' || screen === 'archive' || screen === 'objective' ? 'plans' : undefined;
 
-  return <View style={[styles.app, width >= 600 && styles.wide]}>
+  return <Tutorial.Provider value={guideActive ? dismissTutorial : undefined}>
+    <TutorialLocked.Provider value={guideActive}>
+    <View style={[styles.app, width >= 600 && styles.wide, guideActive && styles.darkBackdrop]}>
     {recovery && <View style={styles.saveError}>
       <Copy style={styles.error} accessibilityRole="alert">{recovery.message}</Copy>
       <Button compact label={plans ? 'Recarregar dados' : 'Tentar novamente'} onPress={recovery.retry} />
@@ -648,21 +693,30 @@ function WorkoutApp({ fontsReady }: { fontsReady: boolean }) {
       <Copy>{session.name} · {session.objective || 'Sem objetivo'}</Copy>
       <Button primary icon={Play} label="Retomar treino" onPress={() => openWorkout(session.planId)} />
     </View>}
-    {plans && section && <View accessibilityRole="tablist" style={styles.sectionTabs}>
+    {tutorialResult === 'history' && screen === 'history' && <View style={styles.historyHint}>
+      <Hint right detail="Para continuar, toque em Evolução.">Confira as séries registradas</Hint>
+    </View>}
+    {plans && section && <View accessibilityRole="tablist" style={[styles.sectionTabs, guideActive && styles.darkBackdrop]}>
       {([
         { id: 'plans', label: 'Fichas', icon: ClipboardList, open: () => { if (!operations.busy) setScreen(libraryScreen()); } },
         { id: 'history', label: 'Histórico', icon: History, open: openHistory },
         { id: 'statistics', label: 'Evolução', icon: ChartColumn, open: openStatistics },
-      ] as const).map(({ id, label, icon: Icon, open }) => <Touch key={id} accessibilityRole="tab"
-        accessibilityState={{ selected: section === id, disabled: busy || failed }}
-        disabled={busy || failed} onPress={open}
-        style={({ pressed }) => [styles.sectionTab, section === id && styles.activeRow, pressed && styles.pressed]}>
-        <Icon size={20} color={section === id ? colors.blueLight : colors.muted} accessible={false} />
-        <Copy style={[styles.tabLabel, section === id && styles.blue]}>{label}</Copy>
-        <View style={[styles.tabMark, section === id && styles.tabSelected]} />
-      </Touch>)}
+      ] as const).map(({ id, label, icon: Icon, open }) => {
+        const target = guideActive && screen === 'history' && id === 'statistics';
+        const highlighted = target || (!guideActive && section === id);
+        return <Touch key={id} tutorialTarget={target} accessibilityRole="tab"
+          accessibilityState={{ selected: section === id, disabled: busy || failed }}
+          disabled={busy || failed} onPress={open}
+          style={({ pressed }) => [styles.sectionTab, highlighted && styles.activeRow, pressed && styles.pressed]}>
+          <Icon size={20} color={highlighted ? colors.blueLight : colors.muted} accessible={false} />
+          <Copy style={[styles.tabLabel, highlighted && styles.blue]}>{label}</Copy>
+          <View style={[styles.tabMark, section === id && styles.tabSelected]} />
+        </Touch>;
+      })}
     </View>}
-  </View>;
+    </View>
+    </TutorialLocked.Provider>
+  </Tutorial.Provider>;
 }
 
 function formatDate(time: number) {
@@ -715,6 +769,7 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
   busy: boolean; covered: boolean;
 }) {
   const { width, fontScale } = useWindowDimensions();
+  const guiding = !!useContext(Tutorial);
   const [filters, setFilters] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const list = useRef<SectionList<WorkoutListReport>>(null);
@@ -811,7 +866,7 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
       onScroll={event => { scrollY.current = event.nativeEvent.contentOffset.y; }}
       keyExtractor={entry => String(entry.id)} contentContainerStyle={styles.historyList}
       stickySectionHeadersEnabled={false}
-      ListHeaderComponent={entries.length > 0 ? <View style={styles.group}>
+      ListHeaderComponent={!guiding && entries.length > 0 ? <View style={styles.group}>
         {!calendar && <View style={styles.quickValues}>
           {quickPeriods.map(({ value, label }) => <Touch key={value} accessibilityRole="button"
             accessibilityState={{ selected: range.period === value }}
@@ -844,7 +899,8 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
       </View> : missing.length ? <Copy>Carregando treinos…</Copy>
         : visible.length < count ? <Button label="Carregar mais treinos" disabled={busy} onPress={() => onPages(pages + 1)} /> : undefined}
       renderSectionHeader={({ section }) => <Heading style={[styles.sectionTitle, styles.historyMonth]}>{section.title}</Heading>}
-      renderItem={({ item }) => <Touch accessibilityRole="button" disabled={busy}
+      renderItem={({ item }) => <Touch tutorialTarget={guiding && item.id === visible[0]?.id}
+        accessibilityRole={guiding ? undefined : 'button'} disabled={busy || guiding}
         ref={node => {
           if (node) itemRefs.current.set(item.id, node);
           else itemRefs.current.delete(item.id);
@@ -862,7 +918,7 @@ function WorkoutHistory({ entries, range, onRange, planId, objective, pages, onP
           {item.done < item.total && <Copy style={styles.blue}>Treino parcial</Copy>}
           {!!item.records.length && <RecordLabel count={item.records.length} />}
         </View>
-        <ChevronRight size={20} color={colors.muted} accessible={false} />
+        {!guiding && <ChevronRight size={20} color={colors.muted} accessible={false} />}
       </Touch>} />
     {filters && <LibrarySheet title="Filtrar por objetivo" close={() => setFilters(false)}>
       {[undefined, ...objectives].map(value => <Touch key={value === undefined ? 'all' : 'name-' + value}
@@ -1145,6 +1201,8 @@ function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives
   onTutorial: () => void;
   onSelect: (id: number | null) => void; onCreate: () => void; onCreatePlan: (id?: number) => void;
 }) {
+  const guiding = !!useContext(Tutorial);
+  const homeScroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const [panel, setPanel] = useState<'create' | 'choose' | Plan>();
   const [chosenPreview, setChosenPreview] = useState<Plan>();
   const chooserOffset = useRef(0);
@@ -1168,33 +1226,40 @@ function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives
   const pending = session && nextSessionSet(session);
   const pendingExercise = session && pending && session.exercises.find(exercise => exercise.position === pending.exercise);
   const completed = session?.sets.filter(isSetComplete).length ?? 0;
+  const guideObjective = guiding && !session;
+  const reuseObjective = guideObjective && objectives.some(item => !plans.some(plan => plan.objectiveId === item.id));
+  const createObjective = <Button tutorialTarget={guideObjective} primary={guideObjective} compact={!guideObjective}
+    variant={guideObjective ? undefined : 'outline'} icon={Plus} label="Criar objetivo" disabled={busy} onPress={onCreate} />;
   return <View style={styles.flex}>
     <View style={styles.homeHeader}>
-      <Image source={require('./assets/logo.png')} style={styles.logo} accessibilityLabel="Anilhô" accessible />
+      <Image source={require('./assets/logo.png')} style={[styles.logo, guiding && styles.dimmed]} accessibilityLabel="Anilhô" accessible />
     </View>
-    <ScrollView style={styles.flex} contentContainerStyle={styles.libraryBody}>
+    <ScrollView ref={homeScroll} style={styles.flex} contentContainerStyle={styles.libraryBody}>
       <Heading style={styles.hero}>Minhas fichas</Heading>
       {blockedPlans.length > 0 && <View style={styles.card}>
         <Heading style={styles.sectionTitle}>Fichas indisponíveis</Heading>
         {blockedPlans.map(message => <Copy key={message}>{message}</Copy>)}
       </View>}
-      {blockedSession ? <View style={[styles.card, styles.featured]}>
+      {blockedSession ? <View style={[styles.card, styles.featured, guiding && styles.darkBackdrop]}>
         <Heading>Treino em andamento indisponível</Heading>
         <Copy>{blockedSession}</Copy>
         <Copy>O treino continua aberto. Enquanto a cadência estiver inválida, não será possível retomá-lo ou iniciar outro.</Copy>
-      </View> : session ? <View style={[styles.card, styles.featured]}>
+      </View> : session ? <View style={[styles.card, styles.featured, guiding && styles.darkBackdrop]}>
         <Copy style={styles.blue}>Treino em andamento</Copy>
         <Heading>{session.name}</Heading>
         <Copy>{session.objective || 'Sem objetivo'}</Copy>
         <Copy style={styles.strong}>{pendingExercise ? 'A seguir · ' + pendingExercise.name : session.exercises.some(item => item.skipped) ? 'Revisar exercícios pulados' : 'Pronto para finalizar'}</Copy>
         <Progress done={completed} total={session.sets.length} />
         <Copy>{completed} de {session.sets.length} séries concluídas</Copy>
-        <Button primary disabled={busy} icon={Play} label="Retomar treino" onPress={() => onStart(session.planId)} />
-      </View> : !featured ? <View style={[styles.card, styles.featured]}>
-        <Heading>Crie sua ficha</Heading>
-        <Copy style={[type.body, { color: colors.text }]}>Adicione exercícios da biblioteca e treine offline. Você pode criar a ficha sem objetivo.</Copy>
+        <Hint scroll={homeScroll}>Retome o treino para continuar de onde parou</Hint>
+        <Button tutorialTarget primary disabled={busy} icon={Play} label="Retomar treino" onPress={() => onStart(session.planId)} />
+      </View> : !featured ? <View style={[styles.card, styles.featured, guiding && styles.darkBackdrop]}>
+        {!guiding && <>
+          <Heading>Crie sua ficha</Heading>
+          <Copy style={[type.body, { color: colors.text }]}>Adicione exercícios da biblioteca e treine offline. Você pode criar a ficha sem objetivo.</Copy>
+        </>}
         <Button primary disabled={busy} icon={Plus} label="Criar ficha" onPress={() => onCreatePlan()} />
-      </View> : <View style={[styles.card, styles.featured]}>
+      </View> : <View style={[styles.card, styles.featured, guiding && styles.darkBackdrop]}>
         <View style={styles.tableTitle}>
           <Copy style={[styles.blue, styles.flex]}>Próximo treino</Copy>
           {plans.length > 1 && <Button variant="ghost" compact label="Trocar treino" onPress={() => {
@@ -1212,7 +1277,11 @@ function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives
           </View>
           <PlanInfo plan={featured} stats={activity.find(item => item.planId === featured.id)} showObjective />
         </Touch>
-        <Button primary disabled={busy} icon={Play} label="Iniciar treino"
+        <Hint scroll={homeScroll} detail={reuseObjective
+          ? 'Crie um objetivo, escolha um que ainda não tem fichas ou inicie o treino atual.'
+          : 'Crie um objetivo para reunir fichas com a mesma meta ou inicie o treino com a ficha atual.'}>Por onde quer começar?</Hint>
+        {guiding && createObjective}
+        <Button tutorialTarget primary={!guiding} disabled={busy} icon={Play} label="Iniciar treino"
           accessibilityLabel={'Iniciar ' + featured.name + ', ' + (featured.objective || 'sem objetivo')} onPress={() => onStart(featured.id)} />
         {lastPlan && lastPlan.id !== featured.id && (
           <Button disabled={busy} icon={Play} label={'Repetir última ficha · ' + lastPlan.name}
@@ -1224,22 +1293,25 @@ function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives
         <Heading style={[styles.sectionTitle, styles.flex]}>Meus objetivos</Heading>
         <Button compact iconOnly icon={Plus} label="Criar ficha ou objetivo" disabled={busy} onPress={() => setPanel('create')} />
       </View>
-      {!objectives.length && <View style={styles.group}>
-        <Copy>Use um objetivo, como Hipertrofia, para reunir fichas relacionadas.</Copy>
-        <Button variant="outline" compact icon={Plus} label="Criar objetivo" disabled={busy} onPress={onCreate} />
+      {(guideObjective ? !featured : !objectives.length) && <View style={styles.group}>
+        {guideObjective ? <Hint scroll={homeScroll} detail={reuseObjective
+          ? 'Um objetivo reúne fichas com a mesma meta. Você também pode tocar em um objetivo abaixo para usá-lo.'
+          : 'Um objetivo reúne fichas para a mesma meta. Por exemplo, os treinos A e B para ganhar força.'}>Toque em Criar objetivo</Hint>
+          : <Copy>Use um objetivo, como Hipertrofia, para reunir fichas relacionadas.</Copy>}
+        {createObjective}
       </View>}
       {cards.map(({ id, name }) => {
         const members = plans.filter(plan => plan.objectiveId === id);
         if (id !== null && members.length === 0) return <View key={id} style={styles.card}>
-          <Touch accessibilityRole="button" style={styles.planPreviewToggle} disabled={busy} onPress={() => onSelect(id)}>
+          <Touch tutorialTarget={reuseObjective} accessibilityRole="button" style={styles.planPreviewToggle} disabled={busy} onPress={() => onSelect(id)}>
             <View style={styles.tableTitle}>
               <Heading style={[styles.sectionTitle, styles.flex]}>{name}</Heading>
               <ChevronRight size={20} color={colors.muted} accessible={false} />
             </View>
             <Copy>Nenhuma ficha</Copy>
           </Touch>
-          <Button compact icon={Plus} label="Criar primeira ficha" accessibilityLabel={'Criar primeira ficha em ' + name}
-            disabled={busy} onPress={() => onCreatePlan(id)} />
+          {!reuseObjective && <Button compact icon={Plus} label="Criar primeira ficha" accessibilityLabel={'Criar primeira ficha em ' + name}
+            disabled={busy} onPress={() => onCreatePlan(id)} />}
         </View>;
         const next = suggestPlan(members, activity, objectives.find(item => item.id === id));
         const latest = activity.find(item => members.some(plan => plan.id === item.planId));
@@ -1254,7 +1326,7 @@ function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives
         </Touch>;
       })}
       <Button icon={Archive} label="Fichas arquivadas" disabled={busy} onPress={onArchived} />
-      <Button variant="ghost" label="Como usar o Anilhô" disabled={busy} onPress={onTutorial} />
+      {!guiding && <Button variant="ghost" label="Como usar o Anilhô" disabled={busy || !!blockedSession} onPress={onTutorial} />}
     </ScrollView>
     {panel === 'create' && <LibrarySheet title="Criar" close={close}>
       <SheetItem label="Criar ficha" icon={ClipboardList} onPress={() => { close(); onCreatePlan(); }} />
@@ -1298,15 +1370,19 @@ function Home({ blockedPlans, blockedSession, onArchived, onTutorial, objectives
   </View>;
 }
 
-function ObjectivePlans({ blockedSession, blockedPlanId, objective, objectives, plans, activity, busy, session, onBack, onRename, onStart, onEdit, onDuplicate, onArchive, onDelete, onSequence, onMove, onAssign }: LibraryProps & {
+function ObjectivePlans({ guidedPlanId, blockedSession, blockedPlanId, objective, objectives, plans, activity, busy, session, onBack, onRename, onStart, onEdit, onDuplicate, onArchive, onDelete, onSequence, onMove, onAssign }: LibraryProps & {
   objective?: Objective; onBack: () => void; onRename: () => void;
   onEdit: (plan?: Plan) => void; onDuplicate: (id: number) => void;
+  guidedPlanId?: number;
   onArchive: (id: number) => void;
   onDelete: (plan: Plan) => void;
   onSequence: (id: number, enabled: boolean) => void;
   onMove: (objectiveId: number, planId: number, direction: -1 | 1) => void;
   onAssign: (planId: number, destination: number | null) => void;
 }) {
+  const guiding = !!useContext(Tutorial);
+  const guidedPlan = plans.find(plan => plan.id === guidedPlanId) ?? plans[0];
+  const objectiveScroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const [organizing, setOrganizing] = useState(false);
   const [panel, setPanel] = useState<{ mode: 'preview' | 'actions' | 'move' | 'remove' | 'copy' | 'archive' | 'delete'; plan: Plan }>();
   const close = () => setPanel(undefined);
@@ -1327,11 +1403,11 @@ function ObjectivePlans({ blockedSession, blockedPlanId, objective, objectives, 
           ]);
         }} />}
     </View>
-    <ScrollView style={styles.flex} contentContainerStyle={styles.libraryBody}>
+    <ScrollView ref={objectiveScroll} style={styles.flex} contentContainerStyle={styles.libraryBody}>
       {objective && !organizing && <View style={styles.card}>
         <View style={styles.tableTitle}>
           <Copy style={[styles.strong, styles.flex]}>Sequência automática</Copy>
-          <Switch value={!!objective.autoSequence} disabled={busy} accessibilityLabel="Sequência automática"
+          <Switch style={guiding && styles.dimmed} value={!!objective.autoSequence} disabled={busy || guiding} accessibilityLabel="Sequência automática"
             onValueChange={enabled => onSequence(objective.id, enabled)} />
         </View>
         <Copy>{objective.autoSequence
@@ -1341,7 +1417,7 @@ function ObjectivePlans({ blockedSession, blockedPlanId, objective, objectives, 
           label={'Iniciar · ' + next.name} onPress={() => onStart(next.id)} />}
       </View>}
       {blockedSession && <Copy>{blockedSession} O treino continua aberto.</Copy>}
-      {!plans.length && <View style={styles.card}>
+      {!plans.length && !guiding && <View style={styles.card}>
         <Heading style={styles.sectionTitle}>Nenhuma ficha por aqui</Heading>
         <Copy>{objective ? 'Crie uma ficha para começar a treinar com este objetivo.' : 'Aqui ficam as fichas que você criar sem escolher um objetivo.'}</Copy>
       </View>}
@@ -1374,11 +1450,15 @@ function ObjectivePlans({ blockedSession, blockedPlanId, objective, objectives, 
               accessibilityLabel={'Subir ' + plan.name} onPress={() => onMove(objective.id, plan.id, -1)} />}
             {index < plans.length - 1 && <Button compact disabled={busy} icon={ArrowDown} label="Descer"
               accessibilityLabel={'Descer ' + plan.name} onPress={() => onMove(objective.id, plan.id, 1)} />}
-          </View> : !session && !blockedSession && <Button primary icon={Play} label="Iniciar treino" disabled={busy}
-            accessibilityLabel={'Iniciar ' + plan.name} onPress={() => onStart(plan.id)} />}
+          </View> : !session && !blockedSession && <>
+            {plan === guidedPlan && <Hint scroll={objectiveScroll} detail="Toque em Iniciar treino para registrar as séries.">Ficha salva</Hint>}
+            <Button tutorialTarget={plan === guidedPlan} primary icon={Play} label="Iniciar treino" disabled={busy}
+            accessibilityLabel={'Iniciar ' + plan.name} onPress={() => onStart(plan.id)} /></>}
         </View>
       ))}
-      {!organizing && <Button icon={Plus} label="Criar ficha" primary={!plans.length} disabled={busy} onPress={() => onEdit()} />}
+      {!organizing && !plans.length && <Hint scroll={objectiveScroll}
+        detail={objective ? `A ficha ficará em “${objective.name}”. Nela, você vai escolher os exercícios, as séries e as repetições.` : undefined}>Toque em Criar ficha</Hint>}
+      {!organizing && <Button tutorialTarget={!plans.length} icon={Plus} label="Criar ficha" primary={!plans.length} disabled={busy} onPress={() => onEdit()} />}
     </ScrollView>
     {selected && panel?.mode === 'preview' && <PlanPreview plan={selected} close={close} session={session}
       busy={busy} onStart={blockedSession ? undefined : onStart} stats={activity.find(item => item.planId === selected.id)} />}
@@ -1429,26 +1509,37 @@ function GuideCard({ title, children }: { title: string; children: string }) {
   </View>;
 }
 
+function useGuideNaming() {
+  const [naming, setNaming] = useState(false);
+  useEffect(() => {
+    if (!naming) return;
+    const hide = Keyboard.addListener('keyboardDidHide', () => setNaming(false));
+    return () => hide.remove();
+  }, [naming]);
+  return [naming, setNaming] as const;
+}
 
 function ObjectiveEditor({ dirty, objective, objectives, busy, onBack, onSave }: {
   dirty: { current: boolean }; objective?: Objective; objectives: Objective[]; busy: boolean; onBack: () => void; onSave: (name: string) => void;
 }) {
+  const guiding = !!useContext(Tutorial);
+  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const [naming, setNaming] = useGuideNaming();
   const [name, setName] = useState(objective?.name ?? '');
   useEffect(() => {
     dirty.current = name !== (objective?.name ?? '');
     return () => { dirty.current = false; };
   }, [name, objective, dirty]);
-  const [error, setError] = useState<string>();
+  const [submitted, setSubmitted] = useState(false);
+  const key = objectiveKey(name);
+  const duplicate = !!key && objectives.some(item => item.id !== objective?.id && objectiveKey(item.name) === key);
+  const valid = !!key && !duplicate;
+  const showSaveHint = guiding && valid && !naming;
 
   function save() {
     if (busy) return;
-    const key = objectiveKey(name);
-    if (!key) {
-      setError('Informe o nome do objetivo.');
-      return;
-    }
-    if (objectives.some((item) => item.id !== objective?.id && objectiveKey(item.name) === key)) {
-      setError('Já existe um objetivo com esse nome.');
+    if (!valid) {
+      setSubmitted(true);
       return;
     }
     Keyboard.dismiss();
@@ -1461,18 +1552,25 @@ function ObjectiveEditor({ dirty, objective, objectives, busy, onBack, onSave }:
         <Button variant="ghost" iconOnly compact label="Voltar" icon={ArrowLeft} onPress={onBack} />
         <Heading style={[styles.sectionTitle, styles.flex]}>{objective ? 'Editar nome do objetivo' : 'Cadastrar objetivo'}</Heading>
       </View>
-      <ScrollView style={styles.flex} contentContainerStyle={styles.home} keyboardShouldPersistTaps="handled">
+      <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={guiding ? styles.libraryBody : styles.home} keyboardShouldPersistTaps="handled">
         {objective ? <Copy>O novo nome vale para todas as fichas deste objetivo. O histórico e o treino em andamento mantêm o nome anterior.</Copy> :
-          <GuideCard title="O que você quer alcançar?">Escolha uma meta, como hipertrofia, ganho de força ou resistência. Você pode criar o objetivo agora e adicionar fichas depois.</GuideCard>}
-        <View>
-          <Copy style={styles.label}>Nome do objetivo</Copy>
-          <Field style={[styles.input, styles.nameInput]} value={name} editable={!busy}
+          !guiding && <GuideCard title="O que você quer alcançar?">Escolha uma meta, como hipertrofia, ganho de força ou resistência. Você pode criar o objetivo agora e adicionar fichas depois.</GuideCard>}
+        <View style={guiding && styles.group}>
+          {guiding && !showSaveHint
+            ? <Hint scroll={scroll} detail="Escreva sua meta e toque em Salvar objetivo.">Dê um nome ao objetivo</Hint>
+            : <Copy style={styles.label}>Nome do objetivo</Copy>}
+          <Field tutorialTarget style={[styles.input, styles.nameInput]} value={name} editable={!busy}
+            placeholder={guiding ? 'Ex. Ganhar força' : undefined} placeholderTextColor={colors.muted}
             accessibilityLabel="Nome do objetivo" selectionColor={colors.blueLight}
-            onChangeText={(value) => { setName(value); setError(undefined); }}
+            onFocus={guiding ? () => setNaming(true) : undefined} onBlur={() => setNaming(false)}
+            onChangeText={(value) => { setName(value); setSubmitted(false); }}
             returnKeyType="done" onSubmitEditing={save} />
         </View>
-        {error && <Copy style={styles.error} accessibilityRole="alert">{error}</Copy>}
-        <Button primary label="Salvar objetivo" onPress={save} />
+        {!valid && (submitted || (guiding && duplicate)) && <Copy style={styles.error} accessibilityRole="alert">
+          {duplicate ? 'Já existe um objetivo com esse nome.' : 'Informe o nome do objetivo.'}
+        </Copy>}
+        {showSaveHint && <Hint scroll={scroll} detail="Depois, você vai criar uma ficha para essa meta.">Toque em Salvar objetivo</Hint>}
+        <Button tutorialTarget={valid} primary label="Salvar objetivo" disabled={busy} onPress={save} />
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -1483,13 +1581,13 @@ type CircuitEditorBlock = Omit<Extract<PlanBlockDraft, { kind: 'circuit' }>, 'ex
 };
 type EditorBlock = (Extract<PlanBlockDraft, { kind: 'exercise' }> | CircuitEditorBlock) & { key: number };
 
-function QuickValues({ values, value, label, onChange, disabled, suffix = '' }: {
-  values: number[]; value: string; label: string; onChange: (value: string) => void; disabled: boolean; suffix?: string;
+function QuickValues({ tutorialTarget, values, value, label, onChange, disabled, suffix = '' }: {
+  tutorialTarget?: boolean; values: number[]; value: string; label: string; onChange: (value: string) => void; disabled: boolean; suffix?: string;
 }) {
   return <View style={styles.quickValues}>
     {values.map(number => {
       const active = String(number) === value;
-      return <Touch key={number} accessibilityRole="button" accessibilityState={{ selected: active, disabled }}
+      return <Touch tutorialTarget={tutorialTarget} key={number} accessibilityRole="button" accessibilityState={{ selected: active, disabled }}
         accessibilityLabel={label + ', ' + number + suffix} disabled={disabled}
         onPress={() => { Keyboard.dismiss(); onChange(String(number)); }}
         style={({ pressed }) => [styles.choice, active && styles.activeRow, pressed && styles.pressed]}>
@@ -1548,6 +1646,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
   function select(item: LibraryExercise) {
     if (busy) return;
     if (multiple) {
+      if (guiding) Keyboard.dismiss();
       setSelected((current) => current.some(({ id }) => id === item.id)
         ? current.filter(({ id }) => id !== item.id) : [...current, item]);
       return;
@@ -1600,6 +1699,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
     }
   }
 
+  const guiding = !!useContext(Tutorial);
   const showRecent = !replacing && !key && !filter;
   const recentItems = useMemo(() => showRecent ? recent.flatMap(id => catalog?.byId.get(id) ?? []) : [],
     [showRecent, recent, catalog]);
@@ -1614,18 +1714,19 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
     const order = selectedOrder.get(item.id);
     const checked = order !== undefined;
     return <View key={item.id} style={[styles.pickerRow, checked && styles.activeRow]}>
-      <Touch accessibilityRole={multiple ? 'checkbox' : 'button'}
+      <Touch tutorialTarget={multiple && (!selected.length || checked)} accessibilityRole={multiple ? 'checkbox' : 'button'}
         accessibilityLabel={replacing ? "Substituir por " + item.name : multiple ? item.name : `Adicionar ${item.name}`}
         accessibilityState={multiple ? { checked } : undefined}
         style={({ pressed }) => [styles.flex, styles.pickerSelection, pressed && styles.pressed]}
         onPress={() => select(item)}>
         <View style={styles.referenceRow}>
-          {multiple && <View style={[styles.pickIndex, checked && styles.activeRow]}><Copy style={styles.blue}>{order === undefined ? '' : order + 1}</Copy></View>}
+          {multiple && !guiding && <View style={[styles.pickIndex, checked && styles.activeRow]}><Copy style={styles.blue}>{order === undefined ? '' : order + 1}</Copy></View>}
           <Copy style={[styles.strong, styles.flex]}>{item.name}</Copy>
+          {guiding && checked && <Check size={20} color={colors.blueLight} accessible={false} />}
         </View>
         {item.muscleGroup && <Copy>{MUSCLE_GROUPS[item.muscleGroup]}</Copy>}
       </Touch>
-      <Button iconOnly compact icon={replacing ? ChartColumn : Ellipsis}
+      {!guiding && <Button iconOnly compact icon={replacing ? ChartColumn : Ellipsis}
         ref={replacing ? node => {
           if (node) historyButtons.current.set(item.id, node);
           else historyButtons.current.delete(item.id);
@@ -1637,7 +1738,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
             historyOrigin.current = item.id;
             setHistoryExercise(item);
           } else showExerciseOptions(item);
-        }} />
+        }} />}
     </View>;
   }
 
@@ -1653,8 +1754,8 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
       : page === 'history' ? heading.current : libraryHeading.current;
   } : null, [shown, page, !!closing]);
   const covered = !!(replacing && historyExercise);
-  return <Panel animationType="slide" onRequestClose={close} onShow={() => setShown(true)}>
-    <SafeAreaView accessibilityViewIsModal style={styles.safe}>
+  return <Panel animationType="slide" onRequestClose={() => { if (!guiding) close(); }} onShow={() => setShown(true)}>
+    <SafeAreaView accessibilityViewIsModal style={[styles.safe, guiding && styles.darkBackdrop]}>
       {(!historyExercise || covered) && <KeyboardAvoidingView style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         pointerEvents={covered ? 'none' : 'auto'} accessibilityElementsHidden={covered}
@@ -1666,7 +1767,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
               : replacing ? 'Substituir exercício' : 'Biblioteca de exercícios'}
           </Heading>
         </View>
-        <FlatList style={styles.flex} scrollEnabled={!covered} contentContainerStyle={styles.home} keyboardShouldPersistTaps="handled"
+        <FlatList style={styles.flex} scrollEnabled={!covered} contentContainerStyle={guiding ? styles.libraryBody : styles.home} keyboardShouldPersistTaps="handled"
           data={form ? [] : results} keyExtractor={item => String(item.id)}
           renderItem={({ item }) => exerciseRow(item)} ListHeaderComponent={<View style={styles.group}>
           {form ? <>
@@ -1695,15 +1796,16 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
               onPress={() => { void saveExercise(); }} />
           </> : <>
           {replacing && <Copy>Escolha o substituto de {replacing.name} só para este treino. As cargas serão limpas.</Copy>}
-          {multiple && <Copy>Toque nos exercícios na ordem do treino. Toque de novo para tirar um da seleção.</Copy>}
+          {multiple && !selected.length && <Hint detail="Busque pelo nome ou toque em um item da lista.">Escolha um exercício</Hint>}
+          {!guiding && multiple && <Copy>Toque nos exercícios na ordem do treino. Toque de novo para tirar um da seleção.</Copy>}
           <View style={styles.searchField}>
             <Search size={20} color={colors.muted} accessible={false} />
-            <Field style={[styles.input, styles.nameInput, styles.flex]} value={query} editable={!saving}
+            <Field tutorialTarget={!selected.length} style={[styles.input, styles.nameInput, styles.flex]} value={query} editable={!saving}
               placeholder="Buscar exercício" placeholderTextColor={colors.muted}
               accessibilityLabel="Buscar exercício pelo nome" selectionColor={colors.blueLight}
               onChangeText={setQuery} />
           </View>
-          {!!groups.length && <ScrollView horizontal showsHorizontalScrollIndicator={false}
+          {!guiding && !!groups.length && <ScrollView horizontal showsHorizontalScrollIndicator={false}
             keyboardShouldPersistTaps="handled" contentContainerStyle={styles.filters}>
             {[undefined, ...groups].map(group => <Touch key={group ?? 'all'} accessibilityRole="button"
               accessibilityState={{ selected: group === filter }}
@@ -1714,7 +1816,7 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
           </ScrollView>}
           {loadError && <>
             <Copy style={styles.error} accessibilityRole="alert">Não foi possível abrir a biblioteca.</Copy>
-            <Button label="Tentar novamente" onPress={() => { setLoadError(false); setAttempt(attempt + 1); }} />
+            <Button tutorialTarget label="Tentar novamente" onPress={() => { setLoadError(false); setAttempt(attempt + 1); }} />
           </>}
           {!items && !loadError && <Copy>Carregando exercícios…</Copy>}
            {matches?.length === 0 && (named?.length ? <Button compact label="Buscar em todos os grupos" onPress={() => setFilter(undefined)} /> : <Copy>{replacing ? "Nenhum outro exercício encontrado." : "Nenhum exercício encontrado com este nome."}</Copy>)}
@@ -1731,12 +1833,13 @@ function ExercisePicker({ replacing, onClose, onSelect, allowMultiple: multiple,
           </>}
           </View>} />
         {multiple && !form && <View style={styles.footer}>
-          {!!selected.length && <ScrollView horizontal keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}
+          {!guiding && !!selected.length && <ScrollView horizontal keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}
             contentContainerStyle={styles.filters}>
             {selected.map((item, index) => <Button key={item.id} compact icon={X} label={`${index + 1}. ${item.name}`}
               accessibilityLabel={'Retirar ' + item.name + ' da seleção'} onPress={() => select(item)} />)}
           </ScrollView>}
-          <Button primary disabled={!selected.length}
+          {!!selected.length && <Hint detail="Para trocar, toque de novo no exercício marcado.">Confirme a seleção</Hint>}
+          <Button tutorialTarget={!!selected.length} primary disabled={!selected.length}
             label={`Adicionar ${selected.length} ${selected.length === 1 ? 'exercício' : 'exercícios'}`}
             onPress={() => { Keyboard.dismiss(); onSelect(selected); }} />
         </View>}
@@ -1900,6 +2003,8 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
   plans: Plan[]; activity: PlanActivity[]; plan?: Plan; initialObjective?: string; initialDraft?: PlanDraft; recovering: boolean; objectives: string[]; busy: boolean;
   onBack: () => void; onSaveDraft: (draft: PlanDraft) => Promise<void>; onDiscardDraft: () => void; onSave: (draft: PlanDraft) => void;
 }) {
+  const guiding = !!useContext(Tutorial);
+  const [naming, setNaming] = useGuideNaming();
   const [name, setName] = useState(initialDraft?.name ?? plan?.name ?? '');
   const [objective, setObjective] = useState(initialDraft?.objective ?? plan?.objective ?? initialObjective ?? '');
   const [blocks, setBlocks] = useState<EditorBlock[]>(() => {
@@ -1943,7 +2048,9 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
     return () => clearTimeout(timeout);
   }, [removed, removalDelay]);
   const [error, setError] = useState<NonNullable<ReturnType<typeof planValidationIssue>>>();
+  const [guideStep, setGuideStep] = useState<'sets' | 'reps' | 'save'>(blocks.length ? 'save' : 'sets');
   const editorScroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const guideSettings = useGuideAnchor(guiding && !naming && guideStep === 'save' ? editorScroll : undefined);
   const scrollTarget = useRef<number | undefined>(undefined);
   const showBlock = useCallback((key?: number) => {
     Keyboard.dismiss();
@@ -1951,7 +2058,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
     setExpanded(key);
   }, []);
   function revealBlock(key: number, y: number) {
-    if (scrollTarget.current !== key) return;
+    if (guiding || scrollTarget.current !== key) return;
     scrollTarget.current = undefined;
     editorScroll.current?.scrollTo({ y: Math.max(0, y - 12), animated: false });
   }
@@ -2057,7 +2164,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
 
   useEffect(() => {
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
-      leave();
+      if (!guiding) leave();
       return true;
     });
     return () => back.remove();
@@ -2166,13 +2273,16 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
       {picker && <ExercisePicker onClose={() => setPicker(undefined)} onSelect={picker.accept}
         allowMultiple={picker.allowMultiple} />}
       <ScrollView ref={editorScroll} style={styles.flex} contentContainerStyle={styles.libraryBody} keyboardShouldPersistTaps="handled">
-        {!plan && !blocks.length && <GuideCard title="Monte seu treino">Dê um nome à ficha, como “Treino A – Pernas”. Depois, adicione os exercícios na ordem em que vai fazer e defina as séries e repetições.</GuideCard>}
+        {!guiding && !plan && !blocks.length && <GuideCard title="Monte seu treino">Dê um nome à ficha, como “Treino A – Pernas”. Depois, adicione os exercícios na ordem em que vai fazer e defina as séries e repetições.</GuideCard>}
         {plan && <Copy>As mudanças valem para os próximos treinos. O treino em andamento e o histórico ficam como estavam.</Copy>}
         {initialDraft && <Copy accessibilityRole="alert">Rascunho recuperado</Copy>}
-        <View>
-          <Copy style={styles.label}>Nome da ficha</Copy>
-          <Field {...editorInput('name', true)} value={name} editable={!busy}
-            accessibilityLabel="Nome da ficha" selectionColor={colors.blueLight}
+        <View style={guiding && styles.group}>
+          {(!name.trim() || naming) && <Hint scroll={editorScroll} detail="Depois de digitar, feche o teclado.">Digite um nome para a ficha</Hint>}
+          {(!guiding || (!!name.trim() && !naming)) && <Copy style={styles.label}>Nome da ficha</Copy>}
+          <Field tutorialTarget {...editorInput('name', true)} value={name} editable={!busy}
+            placeholder={guiding ? 'Ex. Treino A' : undefined} placeholderTextColor={colors.muted}
+            onFocus={guiding ? () => setNaming(true) : undefined} onBlur={() => setNaming(false)}
+            returnKeyType="done" accessibilityLabel="Nome da ficha" selectionColor={colors.blueLight}
             onChangeText={(value) => { setName(value); setError(undefined); }} />
           {fieldError('name')}
         </View>
@@ -2210,7 +2320,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
           const title = block.kind === 'exercise' ? block.exercise.name : label;
           const header = <EditorBlockHeader block={block} title={title} index={index} open={open} busy={busy} toggle={showBlock} />;
           const card = {
-            style: [styles.card, open && styles.openCard],
+            style: [styles.card, open && styles.openCard, guiding && styles.darkBackdrop],
             onLayout: (event: LayoutChangeEvent) => revealBlock(block.key, event.nativeEvent.layout.y),
           };
           if (!open) return <View key={block.key} {...card}>{header}</View>;
@@ -2238,7 +2348,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
               </View>
               <View style={styles.field}>
                 <Copy style={styles.label}>Descanso entre voltas (s)</Copy>
-                <Field {...editorInput(`${index}.rest`)} value={block.rest} editable={!busy} keyboardType="number-pad"
+                <Field tutorialTarget={guideStep === 'save'} {...editorInput(`${index}.rest`)} value={block.rest} editable={!busy} keyboardType="number-pad"
                   accessibilityLabel={`Descanso entre voltas do ${label}, em segundos`} selectionColor={colors.blueLight}
                   placeholder={String(DEFAULT_REST_SECONDS)} placeholderTextColor={colors.muted}
                   onChangeText={(rest) => editCircuit(block.key, { rest })} />
@@ -2318,6 +2428,9 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
           const prior = !exercise.id && previous.get(exercise.libraryId);
           const pristine = exercise.count === '1' && exercise.sets.length === 1 && !first.kg && first.reps === '10'
             && exercise.rest === String(DEFAULT_REST_SECONDS) && !method;
+          const guideSets = guiding && !naming && guideStep === 'sets';
+          const guideReps = guiding && !naming && guideStep === 'reps';
+          const guideLoad = guiding && !naming && guideStep === 'save';
           const changeCount = (value: string) => edit(exercise.key, resizeSets(exercise, value));
           return <View key={exercise.key} {...card}>
             <Reveal style={styles.group}>
@@ -2329,34 +2442,43 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
               <Button compact label="Usar configuração anterior" disabled={busy}
                 onPress={() => edit(exercise.key, prior.settings)} />
             </View>}
-            <View>
+            {guideSets && <Hint scroll={editorScroll} detail="Escolha um atalho ou digite e confirme. Com 2 ou mais, você testa o descanso.">Quantas séries?</Hint>}
+            <View style={guideSets && styles.guideOptions}>
               <View style={styles.tableTitle}>
-                <Copy style={[styles.flex, styles.strong]}>Séries</Copy>
+                <Copy tutorialTarget={guideSets} style={[styles.flex, styles.strong]}>Séries</Copy>
                 <View style={styles.smallInput}>
-                  <Field {...editorInput(`${index}.count`)} value={exercise.count} editable={!busy} keyboardType="number-pad"
+                  <Field tutorialTarget={guideSets} {...editorInput(`${index}.count`)} value={exercise.count} editable={!busy} keyboardType="number-pad"
                     accessibilityLabel={`Quantidade de séries do exercício ${index + 1}`} maxLength={3}
                     onChangeText={changeCount} />
                 </View>
               </View>
               {fieldError(`${index}.count`)}
-              <QuickValues label="Séries" values={[2, 3, 4, 5]} value={exercise.count} onChange={changeCount} disabled={busy} />
+              <QuickValues tutorialTarget={guideSets} label="Séries" values={[2, 3, 4, 5]} value={exercise.count}
+                onChange={value => { changeCount(value); if (guideSets) setGuideStep('reps'); }} disabled={busy} />
+              {guideSets && <Button tutorialTarget compact primary label="Confirmar séries"
+                disabled={busy || !/^\d{1,3}$/.test(exercise.count) || !setCount}
+                onPress={() => { Keyboard.dismiss(); setGuideStep('reps'); }} />}
             </View>
+            {guideReps && <Hint scroll={editorScroll} detail="Escolha um atalho ou digite a meta e confirme.">Quantas repetições por série?</Hint>}
             {!perSet && <>
-              <View>
+              <View style={guideReps && styles.guideOptions}>
                 <View style={styles.tableTitle}>
-                  <Copy style={[styles.flex, styles.strong]}>{variedReps ? 'Repetições de todas as séries' : 'Repetições'}</Copy>
-                  <Field style={[styles.input, styles.smallInput]} value={variedReps ? '' : first.reps}
+                  <Copy tutorialTarget={guideReps} style={[styles.flex, styles.strong]}>{variedReps ? 'Repetições de todas as séries' : 'Repetições'}</Copy>
+                  <Field tutorialTarget={guideReps} style={[styles.input, styles.smallInput]} value={variedReps ? '' : first.reps}
                     placeholder={variedReps ? 'Variável' : undefined} placeholderTextColor={colors.muted}
                     editable={!busy} keyboardType="number-pad" maxLength={9} selectTextOnFocus
                     accessibilityLabel={`Repetições de todas as séries do exercício ${index + 1}`}
                     onChangeText={reps => applyToSets({ reps })} />
                 </View>
-                {!variedReps && <QuickValues label="Repetições" values={[6, 8, 10, 12, 15]} value={first.reps}
-                  onChange={reps => applyToSets({ reps })} disabled={busy} />}
+                {!variedReps && <QuickValues tutorialTarget={guideReps} label="Repetições" values={[6, 8, 10, 12, 15]} value={first.reps}
+                  onChange={reps => { applyToSets({ reps }); if (guideReps) setGuideStep('save'); }} disabled={busy} />}
+                {guideReps && <Button tutorialTarget compact primary label="Confirmar repetições"
+                  disabled={busy || !!validateSet('', first.reps)}
+                  onPress={() => { Keyboard.dismiss(); setGuideStep('save'); }} />}
               </View>
-              <View style={styles.tableTitle}>
-                <Copy style={[styles.flex, styles.strong]}>{variedKg ? 'Carga de todas as séries (kg)' : 'Carga (kg, opcional)'}</Copy>
-                <Field style={[styles.input, styles.smallInput]} value={variedKg ? '' : first.kg}
+              <View ref={guideSettings} collapsable={false} style={styles.tableTitle}>
+                <Copy tutorialTarget={guideLoad} style={[styles.flex, styles.strong]}>{variedKg ? 'Carga de todas as séries (kg)' : 'Carga (kg, opcional)'}</Copy>
+                <Field tutorialTarget={guideLoad} style={[styles.input, styles.smallInput]} value={variedKg ? '' : first.kg}
                   placeholder={variedKg ? 'Variável' : '—'} placeholderTextColor={colors.muted}
                   editable={!busy} keyboardType="decimal-pad" selectTextOnFocus
                   accessibilityLabel={`Carga de todas as séries do exercício ${index + 1}`}
@@ -2365,9 +2487,9 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
             </>}
             <View>
               <View style={styles.tableTitle}>
-                <Copy style={[styles.flex, styles.strong]}>Descanso (s)</Copy>
+                <Copy tutorialTarget={guideLoad} style={[styles.flex, styles.strong]}>Descanso (s)</Copy>
                 <View style={styles.smallInput}>
-                  <Field {...editorInput(`${index}.rest`)} value={exercise.rest} editable={!busy}
+                  <Field tutorialTarget={guideLoad} {...editorInput(`${index}.rest`)} value={exercise.rest} editable={!busy}
                     keyboardType="number-pad"
                     accessibilityLabel={`Descanso em segundos do exercício ${index + 1}`}
                     accessibilityHint="Use zero para pular o descanso" selectionColor={colors.blueLight}
@@ -2375,7 +2497,7 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
                 </View>
               </View>
               {fieldError(`${index}.rest`)}
-              <QuickValues label="Descanso" suffix=" s" values={[30, 45, 60, 90, 120]} value={exercise.rest}
+              <QuickValues tutorialTarget={guideLoad} label="Descanso" suffix=" s" values={[30, 45, 60, 90, 120]} value={exercise.rest}
                 onChange={rest => edit(exercise.key, { rest })} disabled={busy} />
             </View>
             <Button expanded={perSet} compact label={perSet ? 'Recolher séries' : varied ? 'Ver valores por série' : 'Personalizar por série'}
@@ -2509,9 +2631,10 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
             </Reveal>
           </View>;
         })}
-        <View collapsable={false} ref={error?.field === 'add' ? invalidSection : undefined}>
+        <View collapsable={false} style={guiding && styles.group} ref={error?.field === 'add' ? invalidSection : undefined}>
           {fieldError('add')}
-          <Button variant="outline" icon={Plus} label="Adicionar exercício" onPress={() => pickExercise((selection) => {
+          {!!name.trim() && !naming && !blocks.length && <Hint scroll={editorScroll}>Toque em Adicionar exercício</Hint>}
+          <Button tutorialTarget={!!name.trim() && !blocks.length} variant="outline" icon={Plus} label="Adicionar exercício" onPress={() => pickExercise((selection) => {
             const additions = selection.map((item): EditorBlock => ({
               key: nextKey.current++, kind: 'exercise',
               exercise: { ...item, count: '1', sets: [{ kg: '', reps: '10' }], rest: String(DEFAULT_REST_SECONDS), drops: [] },
@@ -2546,7 +2669,9 @@ function PlanEditor({ plans, activity, plan, initialObjective, initialDraft, obj
           <Copy style={[styles.flex, styles.error]} accessibilityRole="alert">Não foi possível salvar o rascunho.</Copy>
           <Button compact label="Tentar novamente" disabled={busy} onPress={() => { void persistDraft(); }} />
         </View>}
-        <Button primary icon={Check} label={busy ? 'Salvando…' : 'Salvar ficha'} busy={busy} disabled={busy} onPress={save} />
+        {!!name.trim() && !naming && blocks.length > 0 && guideStep === 'save' && !picker &&
+          <Hint detail="Se quiser, ajuste a carga e o descanso antes de salvar.">Confira as séries e repetições</Hint>}
+        <Button tutorialTarget={!!name.trim() && blocks.length > 0 && guideStep === 'save'} primary icon={Check} label={busy ? 'Salvando…' : 'Salvar ficha'} busy={busy} disabled={busy} onPress={save} />
       </View>
     </KeyboardAvoidingView>
   );
@@ -2607,14 +2732,14 @@ function WorkoutValueField({ increment = 1, onNext, field, value, label, inputRe
   const increased = higher === null ? '' : isLoad ? formatKg(higher) : String(higher);
   const changeLabel = isLoad ? `a carga em ${formatKg(increment)} kg` : 'as repetições em 1';
 
-  const minus = <Button iconOnly style={styles.adjust} icon={Minus} label={`Diminuir ${changeLabel}`}
+  const minus = <Button tutorialTarget iconOnly style={styles.adjust} icon={Minus} label={`Diminuir ${changeLabel}`}
     disabled={busy || lower === null || lower === amount || decreased.length > maxLength}
     onPress={() => onChange(decreased)} />;
   return <View style={[styles.workoutField, !stacked && styles.inlineField]}>
-    <Copy style={[styles.label, !stacked && styles.stepperLabel]}>{isLoad ? 'Carga (kg)' : 'Repetições'}</Copy>
+    <Copy tutorialTarget style={[styles.label, !stacked && styles.stepperLabel]}>{isLoad ? 'Carga (kg)' : 'Repetições'}</Copy>
     <View style={[styles.workoutStepper, !stacked && styles.flex, large && styles.splitStepper]}>
       {!large && minus}
-      <Field ref={inputRef} style={[styles.input, styles.workoutInput,
+      <Field tutorialTarget ref={inputRef} style={[styles.input, styles.workoutInput,
         large && styles.largeInput, value.length > 6 && styles.longValue, error && styles.invalidInput]}
         accessibilityHint={error}
         value={value} editable={!busy} selectTextOnFocus onFocus={onFocus}
@@ -2623,7 +2748,7 @@ function WorkoutValueField({ increment = 1, onNext, field, value, label, inputRe
         keyboardType={isLoad ? 'decimal-pad' : 'number-pad'} accessibilityLabel={label} maxLength={maxLength}
         selectionColor={colors.blueLight} placeholder="—" placeholderTextColor={colors.muted} />
       {large && minus}
-      <Button iconOnly style={styles.adjust} icon={Plus} label={`Aumentar ${changeLabel}`}
+      <Button tutorialTarget iconOnly style={styles.adjust} icon={Plus} label={`Aumentar ${changeLabel}`}
         disabled={busy || higher === null || !Number.isSafeInteger(higher) || increased.length > maxLength}
         onPress={() => onChange(increased)} />
     </View>
@@ -2701,7 +2826,10 @@ function workoutOrder(session: Session) {
   return blocks;
 }
 
-function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perform, busy, update, showExercises, onOpenExercise, onShowExercises, onBack, onFinish: requestFinish }: {
+function ActiveWorkout({ vibrateOnRest, setVibrateOnRest,
+  dirty, recovery, session, previous, setPrevious, perform, busy, update, showExercises, onOpenExercise, onShowExercises, onBack, onFinish: requestFinish }: {
+  vibrateOnRest: boolean | undefined;
+  setVibrateOnRest: (value: boolean) => void;
   session: Session;
   previous: Awaited<ReturnType<typeof loadPrevious>>;
   setPrevious: (values: Awaited<ReturnType<typeof loadPrevious>>) => void;
@@ -2779,17 +2907,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     return () => clearTimeout(timeout);
   }, [removed, undoDelay]);
   const [undo, setUndo] = useState<{ setId: number; step: number; completedAt: number }>();
-  const [vibrateOnRest, setVibrateOnRest] = useState<boolean>();
   const observedRest = useRef<{ source: number; deadline: number; announced: boolean } | undefined>(undefined);
-  useEffect(() => {
-    let mounted = true;
-    void AsyncStorage.getItem(restVibrationKey).then((value) => {
-      if (mounted) setVibrateOnRest(value === 'true');
-    }).catch(() => {
-      if (mounted) setVibrateOnRest(false);
-    });
-    return () => { mounted = false; };
-  }, []);
   const deadline = rest && 'endsAt' in rest ? rest.endsAt : undefined;
   useEffect(() => {
     if (!rest || deadline === undefined) {
@@ -2807,8 +2925,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     observed.announced = true;
     if (AppState.currentState !== 'active') return;
     announceWorkoutFeedback(rest.short ? 'Pausa curta concluída.' : 'Descanso concluído.');
-    if (vibrateOnRest) Vibration.vibrate(300);
-  }, [deadline, restRunning, vibrateOnRest, rest]);
+  }, [deadline, restRunning, rest]);
   useEffect(() => {
     if (!undo) return;
     const timeout = setTimeout(() => setUndo(undefined), undoDelay);
@@ -2847,11 +2964,13 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
     const timer = setTimeout(() => setApplied(undefined), 3000);
     return () => clearTimeout(timer);
   }, [applied]);
+  const guiding = !!useContext(Tutorial);
+  const guideRest = guiding && restRunning && !shortPause && !!firstPending && !showExercises;
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [focusField, setFocusField] = useState<keyof SetInput>('kg');
-  const [vibrateOnSave, setVibrateOnSave] = useState(false);
+  const [vibrateOnSave, setVibrateOnSave] = useState<boolean>();
   useEffect(() => {
-    void AsyncStorage.getItem('anilho.vibrate-save').then(value => setVibrateOnSave(value === 'true')).catch(() => {});
+    void AsyncStorage.getItem('anilho.vibrate-save').then(value => setVibrateOnSave(value === 'true')).catch(() => setVibrateOnSave(false));
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardOpen(true));
     const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardOpen(false));
     return () => { show.remove(); hide.remove(); };
@@ -2918,8 +3037,11 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
   }, [panel, closingPanel, dismissal, recovery, showExercises, shortPause, focusRevision, busy, keyboardOpen]);
 
   useEffect(() => {
-    scroll.current?.scrollTo({ y: 0, animated: false });
-  }, [showExercises, selected, round, activeId, rowStep]);
+    if (!guiding || showExercises || !activeId) scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [guiding, showExercises, selected, round, activeId, rowStep]);
+
+  const guideFields = useGuideAnchor(guiding && !showExercises && !shortPause && !keyboardOpen ? scroll : undefined,
+    String(activeId) + '-' + rowStep);
 
   function revealField(field: keyof SetInput) {
     const input = (field === 'kg' ? kgInput : repsInput).current;
@@ -3001,7 +3123,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
       });
       setReviewId(undefined);
       setRecordNotice(personalRecord ? { setId: set.id } : undefined);
-      if (vibrateOnSave) Vibration.vibrate(40);
+      if (vibrateOnSave) void workoutHaptic('save');
       setRemoved(undefined);
       setUndo({ setId: saved.id, step, completedAt });
       setStageHistory(undefined);
@@ -3281,14 +3403,14 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
         {showExercises ? <>
           <Heading ref={exerciseListHeading} style={styles.sectionTitle}>Exercícios</Heading>
           <Copy>{session.name} · {session.objective || 'Sem objetivo'}</Copy>
-          <Copy>Toque em um exercício para ir direto às séries dele.</Copy>
+          {guiding && firstPending ? <Hint>Qual exercício quer retomar?</Hint> : <Copy>Toque em um exercício para ir direto às séries dele.</Copy>}
           {[...skipped, ...session.exercises.filter(item => !item.skipped)].map((item) => {
             const sets = session.sets.filter((set) => set.exercise === item.position);
             const done = sets.filter(isSetComplete).length;
             const method = sets.find((set) => set.drops.length || set.tempo);
             const partial = sets.filter((set) => set.stoppedAt !== null).length;
             return (
-              <Touch key={item.position} accessibilityRole="button" disabled={busy}
+              <Touch tutorialTarget={!!firstPending && sets.some(isSetPending)} key={item.position} accessibilityRole="button" disabled={busy}
                 style={({ pressed }) => [styles.card, styles.objectiveCard, pressed && styles.pressed]}
                 onPress={() => {
                   if (item.skipped) return changeSkipped(item.position, false);
@@ -3310,13 +3432,13 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
           <Button ref={addButton} icon={Plus} label="Adicionar exercício" disabled={busy} onPress={() => setAdding(true)} />
           <View style={styles.tableTitle}>
             <Copy style={styles.flex}>Vibrar ao registrar série ou etapa</Copy>
-            <Switch value={vibrateOnSave} disabled={busy} accessibilityLabel="Vibrar ao registrar série ou etapa"
+            <Switch value={vibrateOnSave ?? false} disabled={busy || guiding || vibrateOnSave === undefined} accessibilityLabel="Vibrar ao registrar série ou etapa"
               onValueChange={value => perform(() => AsyncStorage.setItem('anilho.vibrate-save', String(value)),
                 () => setVibrateOnSave(value))} />
           </View>
           <View style={styles.tableTitle}>
             <Copy style={styles.flex}>Vibrar ao terminar o descanso</Copy>
-            <Switch value={vibrateOnRest ?? false} disabled={busy || vibrateOnRest === undefined}
+            <Switch value={vibrateOnRest ?? false} disabled={guiding || busy || vibrateOnRest === undefined}
               accessibilityLabel="Vibrar ao terminar o descanso"
               onValueChange={(value) => perform(() => AsyncStorage.setItem(restVibrationKey, String(value)),
                 () => setVibrateOnRest(value))} />
@@ -3428,7 +3550,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
               </View>;
             }
             return (
-              <View key={set.id} style={[styles.setRow, styles.expandedSet, active && styles.activeRow, done && styles.doneRow]}>
+              <View key={set.id} style={[styles.setRow, styles.expandedSet, active && styles.activeRow, done && styles.doneRow, guiding && styles.darkBackdrop]}>
                 <View style={styles.referenceRow}>
                   <View style={[styles.flex, { minWidth: 132 }]}>
                   {active && !hasSteps ? <Heading style={styles.sectionTitle}>{label} de {circuit?.rounds ?? rows.length}</Heading> :
@@ -3465,7 +3587,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                     onPress={() => editValues(set, { kg: formatKg(previousSet.grams), reps: String(previousSet.reps) })} />
                 </View>}
                 {showFields && <Copy style={styles.strong}>Valores a registrar</Copy>}
-                {showFields && <View key={step?.step ?? 0} style={styles.fields}>
+                {showFields && <View ref={guideFields} collapsable={false} key={step?.step ?? 0} style={styles.fields}>
                   <WorkoutValueField field="kg" value={input.kg} inputRef={kgInput} busy={busy}
                     label={`Carga em quilogramas, ${label}${hasSteps ? `, ${methodStage(set, step?.step ?? 0)}` : ''}`}
                     error={error?.field === 'kg' ? error.message : undefined}
@@ -3478,7 +3600,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
                     onFocus={() => { pendingFocus.current = null; setFocusField('reps'); }}
                     onChange={(reps) => editValues(set, { reps })} />
                 </View>}
-                {showFields && !count && !partialCount && !step && !keyboardOpen &&
+                {!guiding && showFields && !count && !partialCount && !step && !keyboardOpen &&
                   <Copy>Ajuste a carga e as repetições se precisar. Se já estiverem certas, toque em “{actionLabel}”.</Copy>}
                 {showFields && targets.length > 0 && newLoad !== null &&
                   <Button compact disabled={busy}
@@ -3556,10 +3678,14 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
         </>}
       </ScrollView>
       {(!showExercises || !firstPending || removed || undoSet || timerVisible) && <View style={styles.footer}>
+        {shortPause && firstPending && <Hint>Aguarde o fim da pausa ou toque em Pular</Hint>}
+        {guideRest && !keyboardOpen && (rest && 'pausedMs' in rest
+          ? <Hint detail="Retome a contagem ou toque em Pular.">Descanso pausado</Hint>
+          : <Hint detail="Aguarde, use +15 para somar 15 segundos ou toque em Pular para encerrar.">O descanso começou</Hint>)}
         {(removed || (!keyboardOpen && (undoSet || timerVisible))) && <ScrollView
-          style={{ flexGrow: 0, maxHeight: height * (keyboardOpen ? 0.10 : compactWorkout ? 0.28 : 0.34) }}
+          style={{ flexGrow: 0, maxHeight: height * (keyboardOpen ? 0.10 : guideRest ? 0.42 : compactWorkout ? 0.28 : 0.34) }}
           contentContainerStyle={styles.footerInfo} keyboardShouldPersistTaps="handled">
-          {!keyboardOpen && timerVisible && <RestTimer key={rest.source} rest={rest} preview={nextDuringRest} busy={busy}
+          {!keyboardOpen && timerVisible && <RestTimer key={rest.source} rest={rest} preview={nextDuringRest} busy={busy} guiding={guiding}
             onAction={(action) => perform(() => changeRest(session.id, rest.source, action), next => {
               const observed = observedRest.current;
               const alreadyAnnounced = observed?.source === rest.source && observed.deadline === deadline && observed.announced;
@@ -3588,7 +3714,7 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
               disabled={busy} onPress={() => reopen(undoSet, undo)} />
           </View>}
         </ScrollView>}
-        {!showExercises && actionExercise && actionContext && <ScrollView key={actionExercise.id}
+        {!guideRest && !showExercises && actionExercise && actionContext && <ScrollView key={actionExercise.id}
           style={{ flexGrow: 0, maxHeight: height * (keyboardOpen ? 0.14 : 0.22) }}
           keyboardShouldPersistTaps="handled"
           accessibilityElementsHidden={!shortPause}
@@ -3599,17 +3725,24 @@ function ActiveWorkout({ dirty, recovery, session, previous, setPrevious, perfor
           </Copy>
           <Copy accessible={false} importantForAccessibility="no">{seriesContext}</Copy>
         </ScrollView>}
-        {(!firstPending || (!showExercises && !shortPause)) && <View style={styles.workoutActions}>
-          {keyboardOpen && row && <Button compact iconOnly={compactWorkout} icon={compactWorkout ? (focusField === 'kg' ? ArrowRight : X) : undefined} label={focusField === 'kg' ? 'Reps →' : 'Fechar'}
+
+        {!keyboardOpen && !firstPending && <Hint detail="Seu treino será salvo e você verá o resumo.">Toque em Finalizar treino</Hint>}
+        {!guideRest && !keyboardOpen && firstPending && !showExercises && !shortPause && row &&
+          <Hint detail={count === 0
+            ? 'Ao concluir, o descanso configurado começa se houver outra série.'
+            : 'Ao terminar a série, toque no botão abaixo.'}>Ajuste a carga e as repetições</Hint>}
+        {!guideRest && firstPending && !showExercises && !shortPause && !row && <Hint>Avance para a próxima série</Hint>}
+        {(!guideRest || keyboardOpen) && (!firstPending || (!showExercises && !shortPause)) && <View style={styles.workoutActions}>
+          {keyboardOpen && row && <Button tutorialTarget compact iconOnly={compactWorkout} icon={compactWorkout ? (focusField === 'kg' ? ArrowRight : X) : undefined} label={focusField === 'kg' ? 'Reps →' : 'Fechar'}
             accessibilityLabel={focusField === 'kg' ? 'Ir para repetições' : 'Fechar teclado'}
             onPress={() => focusField === 'kg' ? repsInput.current?.focus() : Keyboard.dismiss()} />}
-          {!firstPending ? <Button ref={workoutAction} primary icon={Check} label="Finalizar treino" style={styles.actionButton}
+          {guideRest ? null : !firstPending ? <Button tutorialTarget ref={workoutAction} primary icon={Check} label="Finalizar treino" style={styles.actionButton}
             disabled={busy} onPress={onFinish} />
-            : !showExercises && !shortPause && (row ? <Button key={`${row.id}:${rowStep ?? 0}`} ref={workoutAction} primary icon={Check} style={styles.actionButton}
+            : !showExercises && !shortPause && (row ? <Button tutorialTarget key={`${row.id}:${rowStep ?? 0}`} ref={workoutAction} primary icon={Check} style={styles.actionButton}
               label={savingSet ? 'Salvando…' : actionLabel}
               accessibilityLabel={savingSet ? 'Salvando…' : `${actionLabel}, ${actionContext}`}
               disabled={busy} busy={savingSet} onPress={() => submit(row)} />
-              : <Button ref={workoutAction} primary icon={ArrowRight} label={actionLabel} style={styles.actionButton}
+              : <Button tutorialTarget ref={workoutAction} primary icon={ArrowRight} label={actionLabel} style={styles.actionButton}
                 accessibilityLabel={actionContext ? `${actionLabel}, ${actionContext}` : actionLabel}
                 disabled={busy} onPress={() => move(firstPending.exercise, firstPending)} />)}
         </View>}
@@ -3621,6 +3754,8 @@ const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.canvas },
   historyDetail: { backgroundColor: colors.canvas },
   app: { flex: 1, alignSelf: 'center', width: '100%', maxWidth: size.content },
+  dimmed: { opacity: 0.24 },
+  darkBackdrop: { backgroundColor: colors.scrim, borderColor: colors.canvas },
   wide: { paddingHorizontal: space.sm },
   label: { ...type.label, color: colors.text },
   tabLabel: { ...type.caption, textAlign: 'center' },
@@ -3635,6 +3770,7 @@ const styles = StyleSheet.create({
   logo: { width: 168, height: 62.4, resizeMode: 'contain' },
   home: { padding: space.lg, gap: space.section },
   historyList: { padding: 16 },
+  historyHint: { paddingHorizontal: space.lg },
   historyFilters: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 },
   filterControl: { flexGrow: 1, flexBasis: 132, minWidth: 0 },
   historyMonth: { marginTop: 12, marginBottom: 8 },
@@ -3653,6 +3789,7 @@ const styles = StyleSheet.create({
   sheetItem: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 12, padding: 12, borderRadius: 12 },
   planCardHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
   group: { gap: space.md },
+  guideOptions: { gap: space.sm },
   objectiveCard: { flexDirection: 'row', alignItems: 'center' },
   pressed: { backgroundColor: colors.pressed },
   symbolBox: { width: 56, height: 56, borderRadius: radius.card, backgroundColor: colors.successBg,

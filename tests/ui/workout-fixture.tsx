@@ -6,6 +6,16 @@ import * as storage from '../../src/storage';
 import { parseSet, type Session, type TrainingSet } from '../../src/workout';
 
 jest.mock('expo-font', () => ({ useFonts: () => [true] }));
+jest.mock('expo-notifications', () => ({
+  AndroidImportance: { HIGH: 4 },
+  SchedulableTriggerInputTypes: { DATE: 'date' },
+  setNotificationChannelAsync: jest.fn(async () => null),
+  getPermissionsAsync: jest.fn(async () => ({ granted: true })),
+  getExactAlarmPermissionsAsync: jest.fn(async () => ({ granted: false, canAskAgain: true })),
+  requestExactAlarmPermissionsAsync: jest.fn(async () => ({ granted: true })),
+  cancelScheduledNotificationAsync: jest.fn(async () => undefined),
+  scheduleNotificationAsync: jest.fn(async () => 'anilho-rest'),
+}));
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('react-native-safe-area-context', () =>
@@ -16,10 +26,15 @@ jest.mock('expo-sqlite', () => ({
 jest.mock('../../src/storage', () => ({
   ...jest.requireActual<typeof storage>('../../src/storage'),
   loadWorkoutStart: jest.fn(),
+  loadStatistics: jest.fn(async () => ({ groups: [], exercises: [], reports: [] })),
+  saveObjective: jest.fn(),
+  loadPlanDraft: jest.fn(),
+  savePlanDraft: jest.fn(async () => undefined),
   loadWorkout: jest.fn(),
   startWorkout: jest.fn(),
   loadPrevious: jest.fn(),
   saveSet: jest.fn(),
+  changeRest: jest.fn(),
   listLibraryExercises: jest.fn(),
   listRecentLibraryExerciseIds: jest.fn(),
   listExerciseHistory: jest.fn(),
@@ -33,6 +48,9 @@ jest.mock('../../src/storage', () => ({
 
 export const { loadWorkoutStart, loadWorkout, startWorkout, loadPrevious, saveSet } = jest.mocked(storage);
 export const navigationStorage = jest.mocked({
+  saveObjective: storage.saveObjective,
+  loadPlanDraft: storage.loadPlanDraft,
+  changeRest: storage.changeRest,
   listLibraryExercises: storage.listLibraryExercises,
   listRecentLibraryExerciseIds: storage.listRecentLibraryExerciseIds,
   listExerciseHistory: storage.listExerciseHistory,
@@ -78,6 +96,7 @@ beforeEach(async () => {
     blockedPlans: [], blockedSession: undefined, blockedPlanId: undefined, legacyWarning: undefined,
   });
   loadWorkoutStart.mockImplementation(async () => ({ ...read(), hasSavedWorkoutData: true }));
+  navigationStorage.loadPlanDraft.mockResolvedValue(undefined);
   loadWorkout.mockImplementation(async () => read());
   startWorkout.mockImplementation(async () => structuredClone(persisted));
   loadPrevious.mockImplementation(async () => new Map());
